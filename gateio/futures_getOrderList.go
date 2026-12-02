@@ -121,17 +121,19 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 // ---------------- normal orders (as was) ----------------
 
 type futures_orderList struct {
-	ID          int64   `json:"id"`
-	Contract    string  `json:"contract"`
-	Status      string  `json:"status"`
-	Size        int64   `json:"size"`
-	Left        int64   `json:"left"`
-	Is_close    bool    `json:"is_close"`
-	Text        string  `json:"text"`
-	Price       string  `json:"price"`
-	Fill_price  string  `json:"fill_price"`
-	Create_time float64 `json:"create_time"`
-	Update_time float64 `json:"update_time"`
+	ID           int64   `json:"id"`
+	Contract     string  `json:"contract"`
+	Status       string  `json:"status"`
+	Size         int64   `json:"size"`
+	Left         int64   `json:"left"`
+	Is_close     bool    `json:"is_close"`
+	IsReduceOnly bool    `json:"is_reduce_only"`
+	AutoSize     string  `json:"auto_size"`
+	Text         string  `json:"text"`
+	Price        string  `json:"price"`
+	Fill_price   string  `json:"fill_price"`
+	Create_time  float64 `json:"create_time"`
+	Update_time  float64 `json:"update_time"`
 }
 
 // ---------------- price_orders (trigger/auto orders) ----------------

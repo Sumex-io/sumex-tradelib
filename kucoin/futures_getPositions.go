@@ -53,4 +53,8 @@ type futures_Position struct {
 	Leverage         float64 `json:"leverage"`
 	OpeningTimestamp int64   `json:"openingTimestamp"`
 	CurrentTimestamp int64   `json:"currentTimestamp"`
+
+	LiquidationPrice utils.NumString `json:"liquidationPrice"`
+	PosInit          utils.NumString `json:"posInit"`
+	PosMaint         utils.NumString `json:"posMaint"`
 }

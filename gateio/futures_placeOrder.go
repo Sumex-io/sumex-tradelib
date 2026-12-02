@@ -30,6 +30,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -152,7 +171,7 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		// size logic:
 		// - if size not provided => close full position
 		// - if size provided => partial close
-		hasSize := s.size != nil && strings.TrimSpace(*s.size) != ""
+		hasSize := s.size != nil && strings.TrimSpace(*s.size) != "" && (s.entirePosition == nil || !*s.entirePosition)
 		if !hasSize {
 			// full close
 			init.Size = 0
@@ -334,6 +353,12 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 	if s.reduce != nil && *s.reduce == true {
 		m["reduce_only"] = true
+	}
+	if s.tpPrice != nil {
+		m["tpsl_tp_trigger_price"] = *s.tpPrice
+	}
+	if s.slPrice != nil {
+		m["tpsl_sl_trigger_price"] = *s.slPrice
 	}
 
 	r.SetFormParams(m)

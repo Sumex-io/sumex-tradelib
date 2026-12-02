@@ -81,7 +81,17 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return nil, err
 	}
 
-	out := s.convert.convertFuturesOrdersHistory(answ)
+	fills, err := requestHyperliquidUserFills(ctx, hyperliquidUserTradesParams{
+		callAPI:   s.callAPI,
+		user:      s.user,
+		startTime: s.startTime,
+		errPrefix: "hyperliquid futures ordersHistory",
+	}, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	out := s.convert.convertFuturesOrdersHistory(answ, groupHLFillsByOrder(fills))
 
 	if s.symbol != nil && strings.TrimSpace(*s.symbol) != "" {
 		want := strings.TrimSpace(*s.symbol)

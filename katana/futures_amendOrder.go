@@ -1,6 +1,7 @@
 package katana
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -271,8 +272,8 @@ func fetchOrderByID(
 		return katanaOrder{}, err
 	}
 
-	var raw []katanaOrder
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeOrderByIDResponse(data)
+	if err != nil {
 		return katanaOrder{}, err
 	}
 	if len(raw) == 0 {
@@ -282,6 +283,26 @@ func fetchOrderByID(
 		return katanaOrder{}, fmt.Errorf("katana: GET /v1/orders?orderId=%s returned %d rows, want at most 1", orderID, len(raw))
 	}
 	return raw[0], nil
+}
+
+// decodeOrderByIDResponse accepts both the single object Katana returns for ?orderId= and an array.
+func decodeOrderByIDResponse(data []byte) ([]katanaOrder, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var single katanaOrder
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(single.OrderId) == "" {
+			return nil, nil
+		}
+		return []katanaOrder{single}, nil
+	}
+	var raw []katanaOrder
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 // resolveTriggerType is the wire-string-to-enum direction, used by amendOrder to carry an original

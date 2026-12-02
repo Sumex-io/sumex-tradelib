@@ -175,4 +175,5 @@ type Futures_OrdersList struct {
 	MarginMode    string `json:"marginMode" bson:"marginMode"`
 	TpOrder       bool   `json:"tpOrder" bson:"tpOrder"`
 	SlOrder       bool   `json:"slOrder" bson:"slOrder"`
+	ReduceOnly    bool   `json:"reduceOnly,omitempty" bson:"reduceOnly,omitempty"`
 }

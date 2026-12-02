@@ -334,7 +334,8 @@ func (s *spotOrderStatus) UnmarshalJSON(b []byte) error {
 		if err := json.Unmarshal(b, &v); err != nil {
 			return err
 		}
-		if strings.EqualFold(strings.TrimSpace(v), "success") {
+		// Grouped TP/SL legs report a waiting state instead of an oid.
+		if t := strings.TrimSpace(v); strings.EqualFold(t, "success") || t == "waitingForFill" || t == "waitingForTrigger" {
 			s.Success = true
 			return nil
 		}

@@ -163,7 +163,7 @@ func (c *spot_converts) convertCancelOrderSpot(_ spot_placeOrderResponse, oid in
 	return out
 }
 
-func (c *spot_converts) convertSpotOrdersHistory(in []hlHistoricalOrder) (out []entity.Spot_OrdersHistory) {
+func (c *spot_converts) convertSpotOrdersHistory(in []hlHistoricalOrder, fills map[string]hlOrderFills) (out []entity.Spot_OrdersHistory) {
 	if len(in) == 0 {
 		return out
 	}
@@ -202,6 +202,12 @@ func (c *spot_converts) convertSpotOrdersHistory(in []hlHistoricalOrder) (out []
 			updateTime = createTime
 		}
 
+		executedSize, executedPrice := size, strings.TrimSpace(item.Order.LimitPx)
+		fee, feeAsset := "", ""
+		if f, ok := fills[strconv.FormatInt(item.Order.Oid, 10)]; ok {
+			executedSize, executedPrice, fee, feeAsset = f.size(), f.avgPrice(), f.feeString(), f.feeAsset
+		}
+
 		out = append(out, entity.Spot_OrdersHistory{
 			Symbol:        assetID,
 			OrderID:       strconv.FormatInt(item.Order.Oid, 10),
@@ -209,8 +215,10 @@ func (c *spot_converts) convertSpotOrdersHistory(in []hlHistoricalOrder) (out []
 			Side:          side,
 			Size:          size,
 			Price:         strings.TrimSpace(item.Order.LimitPx),
-			ExecutedSize:  size,
-			ExecutedPrice: strings.TrimSpace(item.Order.LimitPx),
+			ExecutedSize:  executedSize,
+			ExecutedPrice: executedPrice,
+			Fee:           fee,
+			FeeAsset:      feeAsset,
 			Type:          orderType,
 			Status:        status,
 			CreateTime:    createTime,
@@ -359,30 +367,17 @@ func (c *futures_converts) convertUnifiedBalance(perps futures_clearinghouseStat
 	return out
 }
 
-func (c *futures_converts) convertLeverage(in futures_clearinghouseState, symbol string, marginMode *entity.MarginModeType) (out entity.Futures_Leverage) {
-	for idx, item := range in.AssetPositions {
-		coin := strings.TrimSpace(item.Position.Coin)
-		if coin == "" {
-			continue
-		}
-		if !futuresMatchSymbol(symbol, coin, idx) {
-			continue
-		}
-
-		mode := strings.ToUpper(strings.TrimSpace(item.Position.Leverage.Type))
-		// if marginMode != nil {
-		// 	wantMode := strings.ToUpper(strings.TrimSpace(string(*marginMode)))
-		// 	if wantMode != "" && mode != wantMode {
-		// 		continue
-		// 	}
-		// }
-
-		out.Symbol = coin + "/USDC"
-		out.Leverage = utils.Int64ToString(item.Position.Leverage.Value)
-		out.MarginMode = mode
-		return out
+func (c *futures_converts) convertLeverage(in hlActiveAssetData, coin string) (out entity.Futures_Leverage) {
+	out.Symbol = coin + "/USDC"
+	if in.Leverage.Value > 0 {
+		out.Leverage = utils.Int64ToString(in.Leverage.Value)
 	}
-
+	switch strings.ToLower(strings.TrimSpace(in.Leverage.Type)) {
+	case "cross":
+		out.MarginMode = string(entity.MarginModeTypeCross)
+	case "isolated":
+		out.MarginMode = string(entity.MarginModeTypeIsolated)
+	}
 	return out
 }
 
@@ -418,8 +413,10 @@ func (c *futures_converts) convertPositions(in futures_clearinghouseState) (out 
 			Leverage:         utils.Int64ToString(item.Position.Leverage.Value),
 			EntryPrice:       item.Position.EntryPx,
 			MarkPrice:        markPrice,
+			LiquidationPrice: strings.TrimSpace(item.Position.LiquidationPx),
 			UnRealizedProfit: item.Position.UnrealizedPnl,
 			Notional:         notional,
+			Margin:           strings.TrimSpace(item.Position.MarginUsed),
 			HedgeMode:        false,
 			MarginMode:       marginMode,
 			UpdateTime:       in.Time,
@@ -428,7 +425,7 @@ func (c *futures_converts) convertPositions(in futures_clearinghouseState) (out 
 	return out
 }
 
-func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder) (out []entity.Futures_OrdersHistory) {
+func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder, fills map[string]hlOrderFills) (out []entity.Futures_OrdersHistory) {
 	if len(in) == 0 {
 		return out
 	}
@@ -446,15 +443,7 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder) (
 			continue
 		}
 
-		side := strings.ToUpper(strings.TrimSpace(item.Order.Side))
-		positionSide := "LONG"
-		if side == "A" {
-			side = "SELL"
-			positionSide = "SHORT"
-		} else {
-			side = "BUY"
-			positionSide = "LONG"
-		}
+		side := hlFillSide(item.Order.Side)
 
 		orderType := strings.ToUpper(strings.TrimSpace(item.Order.OrderType))
 		if orderType == "" {
@@ -498,16 +487,17 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder) (
 			slOrder = true
 			orderType = string(entity.OrderTypeStop)
 		}
-		if tpOrder || slOrder {
-			if side == "SELL" {
-				positionSide = "LONG"
-			} else {
-				positionSide = "SHORT"
-			}
-		}
+		reduceOnly := item.Order.ReduceOnly || tpOrder || slOrder
+		positionSide := oneWayPositionSide(side, reduceOnly)
 
 		price := strings.TrimSpace(item.Order.LimitPx)
 		executedPrice := price
+		executedSize := size
+		fee, feeAsset, realised := "", "", ""
+		if f, ok := fills[strconv.FormatInt(item.Order.Oid, 10)]; ok {
+			executedSize, executedPrice, fee, feeAsset = f.size(), f.avgPrice(), f.feeString(), f.feeAsset
+			realised = hlDecimalString(f.closedPnl, hlHistoryAmountDecimals)
+		}
 
 		if item.Order.IsTrigger &&
 			strings.TrimSpace(item.Order.TriggerPx) != "" &&
@@ -516,22 +506,26 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder) (
 		}
 
 		out = append(out, entity.Futures_OrdersHistory{
-			Symbol:        coin + "/USDC",
-			OrderID:       strconv.FormatInt(item.Order.Oid, 10),
-			ClientOrderID: item.clientOrderID(),
-			Side:          side,
-			PositionSide:  positionSide,
-			PositionSize:  size,
-			ExecutedSize:  size,
-			Price:         price,
-			ExecutedPrice: executedPrice,
-			HedgeMode:     false,
-			Type:          orderType,
-			Status:        status,
-			CreateTime:    createTime,
-			UpdateTime:    updateTime,
-			TpOrder:       tpOrder,
-			SlOrder:       slOrder,
+			Symbol:         coin + "/USDC",
+			OrderID:        strconv.FormatInt(item.Order.Oid, 10),
+			ClientOrderID:  item.clientOrderID(),
+			Side:           side,
+			PositionSide:   positionSide,
+			PositionSize:   size,
+			ExecutedSize:   executedSize,
+			Price:          price,
+			ExecutedPrice:  executedPrice,
+			RealisedProfit: realised,
+			Fee:            fee,
+			FeeAsset:       feeAsset,
+			HedgeMode:      false,
+			Type:           orderType,
+			Status:         status,
+			CreateTime:     createTime,
+			UpdateTime:     updateTime,
+			TpOrder:        tpOrder,
+			SlOrder:        slOrder,
+			ReduceOnly:     reduceOnly,
 		})
 	}
 
@@ -701,25 +695,8 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 			}
 		}
 
-		positionSide := ""
-		switch {
-		case tpOrder || slOrder:
-			// TP/SL закрывает существующую позицию, поэтому side ордера
-			// противоположна стороне позиции
-			if side == "SELL" {
-				positionSide = "LONG"
-			} else {
-				positionSide = "SHORT"
-			}
-
-		default:
-			// обычная текущая логика для не-trigger/opening order
-			if side == "SELL" {
-				positionSide = "SHORT"
-			} else {
-				positionSide = "LONG"
-			}
-		}
+		reduceOnly := o.ReduceOnly || tpOrder || slOrder
+		positionSide := oneWayPositionSide(side, reduceOnly)
 
 		size := strings.TrimSpace(o.OrigSz)
 		if size == "" {
@@ -756,6 +733,7 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 			MarginMode:    "",
 			TpOrder:       tpOrder,
 			SlOrder:       slOrder,
+			ReduceOnly:    reduceOnly,
 		})
 	}
 
@@ -1067,4 +1045,62 @@ func absDecimalString(s string) string {
 		return strings.TrimPrefix(s, "-")
 	}
 	return s
+}
+
+// oneWayPositionSide: a reduce-only order closes the side opposite to its own.
+func oneWayPositionSide(side string, reduceOnly bool) string {
+	if (side == "SELL") != reduceOnly {
+		return "SHORT"
+	}
+	return "LONG"
+}
+
+const hlAvgFillPriceDecimals = 10
+
+type hlOrderFills struct {
+	sz        *big.Rat
+	notional  *big.Rat
+	fee       *big.Rat
+	closedPnl *big.Rat
+	feeAsset  string
+}
+
+func (f hlOrderFills) size() string {
+	return hlDecimalString(f.sz, hlHistorySizeDecimals)
+}
+
+func (f hlOrderFills) avgPrice() string {
+	if f.sz.Sign() == 0 {
+		return ""
+	}
+	return hlDecimalString(new(big.Rat).Quo(f.notional, f.sz), hlAvgFillPriceDecimals)
+}
+
+func (f hlOrderFills) feeString() string {
+	return hlDecimalString(f.fee, hlHistoryAmountDecimals)
+}
+
+// groupHLFillsByOrder sums the fills of each order: historicalOrders carries the limit price, not what was paid.
+func groupHLFillsByOrder(in []hlUserFill) map[string]hlOrderFills {
+	out := make(map[string]hlOrderFills, len(in))
+	for _, item := range in {
+		oid := stringifyHLID(item.Oid)
+		if oid == "" {
+			continue
+		}
+		f, ok := out[oid]
+		if !ok {
+			f = hlOrderFills{sz: new(big.Rat), notional: new(big.Rat), fee: new(big.Rat), closedPnl: new(big.Rat)}
+		}
+		sz := hlDecimal(absDecimalString(item.Sz))
+		f.sz.Add(f.sz, sz)
+		f.notional.Add(f.notional, new(big.Rat).Mul(sz, hlDecimal(item.Px)))
+		f.fee.Add(f.fee, hlDecimal(item.Fee))
+		f.closedPnl.Add(f.closedPnl, hlDecimal(item.ClosedPnl))
+		if f.feeAsset == "" {
+			f.feeAsset = strings.TrimSpace(item.FeeToken)
+		}
+		out[oid] = f
+	}
+	return out
 }

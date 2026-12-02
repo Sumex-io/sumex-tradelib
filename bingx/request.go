@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -240,6 +241,26 @@ func createBodyFutures(r *utils.Request) error {
 	return nil
 }
 
+func unencodedQuery(q url.Values) string {
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		for _, v := range q[k] {
+			if b.Len() > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(v)
+		}
+	}
+	return b.String()
+}
+
 func createSign(r *utils.Request) error {
 	if r.SecType == utils.SecTypeSigned {
 		sf, err := utils.SignFunc(utils.KeyTypeHmac)
@@ -247,6 +268,12 @@ func createSign(r *utils.Request) error {
 			return err
 		}
 		raw := r.QueryString
+		// BingX signs unencoded values; it only differs once a value carries JSON (attached TP/SL).
+		if strings.ContainsAny(raw, "%") {
+			if unescaped := unencodedQuery(r.Query); strings.ContainsAny(unescaped, "{[") {
+				raw = unescaped
+			}
+		}
 
 		sign, err := sf(r.TmpSig, raw)
 		if err != nil {

@@ -487,17 +487,36 @@ func toPosition(p katanaPosition, m Market) entity.Futures_Positions {
 		Leverage:     leverage,
 		// Katana nets one signed position per market and has no native position id; left empty
 		// rather than guessed, as the hyperliquid connector does for the same shape.
-		PositionID:       "",
-		EntryPrice:       p.EntryPrice,
-		MarkPrice:        p.MarkPrice,
-		UnRealizedProfit: p.UnrealizedPnL,
-		RealizedProfit:   p.RealizedPnL,
-		Notional:         mulAbsDecimal8(p.Quantity, p.MarkPrice),
-		HedgeMode:        false,
-		MarginMode:       "CROSS",
-		CreateTime:       p.Time,
-		UpdateTime:       p.Time,
+		PositionID:        "",
+		EntryPrice:        p.EntryPrice,
+		MarkPrice:         p.MarkPrice,
+		LiquidationPrice:  p.LiquidationPrice,
+		UnRealizedProfit:  p.UnrealizedPnL,
+		RealizedProfit:    p.RealizedPnL,
+		Notional:          mulAbsDecimal8(p.Quantity, p.MarkPrice),
+		Margin:            p.MarginRequirement,
+		MaintenanceMargin: katanaMaintenanceMargin(p, m),
+		HedgeMode:         false,
+		MarginMode:        "CROSS",
+		CreateTime:        p.Time,
+		UpdateTime:        p.Time,
 	}
+}
+
+// katanaMaintenanceMargin follows the docs: maintenance margin fraction × |quantity| × index price.
+func katanaMaintenanceMargin(p katanaPosition, m Market) string {
+	indexPrice := p.IndexPrice
+	if strings.TrimSpace(indexPrice) == "" {
+		indexPrice = m.IndexPrice
+	}
+	if strings.TrimSpace(m.MaintenanceMarginFraction) == "" || strings.TrimSpace(indexPrice) == "" {
+		return ""
+	}
+	notional := mulAbsDecimal8(p.Quantity, indexPrice)
+	if notional == "" {
+		return ""
+	}
+	return mulAbsDecimal8(notional, m.MaintenanceMarginFraction)
 }
 
 // classifyTriggerOrder reports whether a Katana order type string (API_NOTES.md's "Order Type

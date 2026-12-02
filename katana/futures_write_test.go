@@ -1205,7 +1205,7 @@ func TestCancelOrderReturnsOrderIdInErrorWhenResponseOmitsIt(t *testing.T) {
 // --- amendOrder ---
 
 // plainOpenOrderFixture/reduceOnlyOpenOrderFixture/stopLossOpenOrderFixture are
-// GET /v1/orders?orderId=... responses (an array, per API_NOTES.md) used by every amendOrder test
+// GET /v1/orders?orderId=... responses (an array; live Katana returns a single object, also accepted) used by every amendOrder test
 // below to answer fetchOrderByID's pre-cancel read.
 const plainOpenOrderFixture = `[{"market":"ETH-USD","orderId":"ord-1","time":1699999999000,"status":"active","type":"limit","side":"buy","originalQuantity":"1.00000000","executedQuantity":"0.00000000","price":"2500.00000000","reduceOnly":false,"selfTradePrevention":"dc"}]`
 
@@ -2157,5 +2157,67 @@ func TestPlaceOrderOmitsTimeInForceOnEveryMarketVariantButKeepsItOnLimits(t *tes
 				t.Fatalf("selfTradePrevention = %q, want dc on a %s order", p.SelfTradePrevention, tc.wantWireType)
 			}
 		})
+	}
+}
+
+func TestDecodeOrderByIDResponseAcceptsObjectAndArray(t *testing.T) {
+	object := strings.TrimSuffix(strings.TrimPrefix(plainOpenOrderFixture, "["), "]")
+	cases := []struct {
+		name    string
+		body    string
+		wantLen int
+	}{
+		{"object", object, 1},
+		{"object with whitespace", "\n  " + object + "\n", 1},
+		{"array", plainOpenOrderFixture, 1},
+		{"empty array", `[]`, 0},
+		{"empty object", `{}`, 0},
+		{"two rows", "[" + object + "," + object + "]", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeOrderByIDResponse([]byte(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.wantLen {
+				t.Fatalf("len = %d, want %d", len(got), tc.wantLen)
+			}
+			if tc.wantLen > 0 && got[0].OrderId != "ord-1" {
+				t.Fatalf("orderId = %q, want ord-1", got[0].OrderId)
+			}
+		})
+	}
+	if _, err := decodeOrderByIDResponse([]byte(`"nope"`)); err == nil {
+		t.Fatal("expected an error for a non-object, non-array body")
+	}
+}
+
+func TestAmendOrderAcceptsSingleObjectOrderResponse(t *testing.T) {
+	var placeBody katanaSignedRequest[katanaPlaceOrderParams]
+	object := strings.TrimSuffix(strings.TrimPrefix(reduceOnlyOpenOrderFixture, "["), "]")
+	server := muxServer(t, map[string]http.HandlerFunc{
+		"/v1/wallets":    func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, signedWalletFixture) },
+		"GET /v1/orders": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, object) },
+		"DELETE /v1/orders": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(t, w, `[{"orderId":"ord-1","status":"canceled"}]`)
+		},
+		"POST /v1/orders": func(w http.ResponseWriter, r *http.Request) {
+			placeBody = readSignedBody[katanaPlaceOrderParams](t, r)
+			writeJSON(t, w, placedOrderFixture)
+		},
+	})
+	defer server.Close()
+
+	c := newSigningFuturesClient(server.URL)
+
+	if _, err := c.NewAmendOrder().
+		Symbol("ETH-USD").OrderID("ord-1").Side(entity.SideTypeSell).
+		NewSize("2").NewPrice("2600").
+		Do(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !placeBody.Parameters.ReduceOnly || placeBody.Parameters.Side != "sell" {
+		t.Fatalf("replacement = %+v, want reduceOnly sell carried from the object response", placeBody.Parameters)
 	}
 }

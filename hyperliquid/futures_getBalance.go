@@ -79,8 +79,9 @@ type futures_clearinghouseState struct {
 				Type  string `json:"type"`
 				Value int64  `json:"value"`
 			} `json:"leverage"`
-			MarginUsed  string `json:"marginUsed"`
-			MaxLeverage int64  `json:"maxLeverage"`
+			MarginUsed    string `json:"marginUsed"`
+			LiquidationPx string `json:"liquidationPx"`
+			MaxLeverage   int64  `json:"maxLeverage"`
 		} `json:"position"`
 	} `json:"assetPositions"`
 	Time int64 `json:"time"`

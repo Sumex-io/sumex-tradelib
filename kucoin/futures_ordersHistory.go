@@ -3,7 +3,9 @@ package kucoin
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"net/http"
+	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -54,7 +56,12 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return res, err
 	}
 
-	out := s.convert.convertOrdersHistory(dropInverse(normalItems, func(o futures_ordersHistory_Response) string { return o.Symbol }))
+	fills, err := s.fetchFills(ctx, opts...)
+	if err != nil {
+		return res, err
+	}
+
+	out := s.convert.convertOrdersHistory(dropInverse(normalItems, func(o futures_ordersHistory_Response) string { return o.Symbol }), sumKucoinFeesByOrder(fills))
 
 	// ------------------------------------------------
 	// 2) Done stop orders для разметки TP/SL
@@ -159,6 +166,69 @@ func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, opts ...uti
 	}
 
 	return answ.Result.Items, nil
+}
+
+// fetchFills reads the fills of the same window: the done-orders list carries no fee.
+func (s *futures_ordersHistory) fetchFills(ctx context.Context, opts ...utils.RequestOption) ([]futures_userTrade, error) {
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: "/api/v1/fills",
+		SecType:  utils.SecTypeSigned,
+	}
+
+	m := utils.Params{"pageSize": 1000}
+	if s.symbol != nil {
+		m["symbol"] = *s.symbol
+	}
+	if s.startTime != nil {
+		m["startAt"] = *s.startTime
+	}
+	if s.endTime != nil {
+		m["endAt"] = *s.endTime
+	}
+	r.SetParams(m)
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	var answ struct {
+		Result struct {
+			Items []futures_userTrade `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
+	}
+
+	return answ.Result.Items, nil
+}
+
+type kucoinOrderFee struct {
+	fee      string
+	currency string
+}
+
+func sumKucoinFeesByOrder(fills []futures_userTrade) map[string]kucoinOrderFee {
+	sums := make(map[string]*big.Rat, len(fills))
+	currency := make(map[string]string, len(fills))
+	for _, f := range fills {
+		fee, ok := new(big.Rat).SetString(strings.TrimSpace(f.Fee))
+		if f.OrderID == "" || !ok {
+			continue
+		}
+		if sums[f.OrderID] == nil {
+			sums[f.OrderID] = new(big.Rat)
+			currency[f.OrderID] = f.FeeCurrency
+		}
+		sums[f.OrderID].Add(sums[f.OrderID], fee)
+	}
+	out := make(map[string]kucoinOrderFee, len(sums))
+	for id, sum := range sums {
+		out[id] = kucoinOrderFee{fee: kucoinTrimRat(sum, 12), currency: currency[id]}
+	}
+	return out
 }
 
 func (s *futures_ordersHistory) fetchDoneStopOrders(ctx context.Context, opts ...utils.RequestOption) ([]futures_stopOrderHistory, error) {

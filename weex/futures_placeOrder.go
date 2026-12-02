@@ -29,6 +29,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -148,6 +167,13 @@ func (s *futures_placeOrder) doNormalOrder(ctx context.Context, opts ...utils.Re
 		m["timeInForce"] = "GTC"
 	}
 
+	if s.tpPrice != nil {
+		m["tpTriggerPrice"] = *s.tpPrice
+	}
+	if s.slPrice != nil {
+		m["slTriggerPrice"] = *s.slPrice
+	}
+
 	r.SetFormParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
@@ -200,16 +226,20 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 		planType = "TAKE_PROFIT"
 	}
 
+	clientAlgoID := resolveClientOrderID(s.brokerID, *s.clientOrderID)
+
 	m := utils.Params{
 		"symbol":       *s.symbol,
-		"clientAlgoId": *s.clientOrderID,
+		"clientAlgoId": clientAlgoID,
 		"planType":     planType,
 		"triggerPrice": *s.price,
 		"positionSide": strings.ToUpper(string(*s.positionSide)),
 	}
 
 	// Without a quantity WeEx sets the TP/SL on the whole position; any quantity, even the full size, makes it partial.
-	if s.size != nil && *s.size != "" {
+	if s.entirePosition != nil && *s.entirePosition {
+		m["closePosition"] = true
+	} else if s.size != nil && *s.size != "" {
 		m["quantity"] = *s.size
 	}
 
@@ -242,7 +272,7 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 
 	return s.convert.convertPlaceOrder(futures_placeOrder_Response{
 		OrderId:       answ[0].OrderId.String(),
-		ClientOrderId: *s.clientOrderID,
+		ClientOrderId: clientAlgoID,
 		Success:       true,
 	}), nil
 }

@@ -29,6 +29,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -140,8 +159,14 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 			m["type"] = "STOP_MARKET"
 		}
 
-		// если size указан — частичное закрытие позиции
-		if s.size != nil {
+		entire := s.entirePosition != nil && *s.entirePosition
+		if entire {
+			// closePosition still wants quantity but must not be combined with reduceOnly.
+			m["closePosition"] = "true"
+			if s.size != nil {
+				m["quantity"] = *s.size
+			}
+		} else if s.size != nil {
 			m["quantity"] = *s.size
 			if s.hedgeMode == nil || *s.hedgeMode == false {
 				m["reduceOnly"] = "true"
@@ -152,7 +177,7 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 
 		// reduceOnly если явно задан (пусть переопределяет/дублирует — биржа разрулит)
-		if s.reduce != nil && *s.reduce == true {
+		if !entire && s.reduce != nil && *s.reduce == true {
 			m["reduceOnly"] = "true"
 		}
 
@@ -218,6 +243,21 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 	}
 
+	if s.tpPrice != nil {
+		j, err := bingxAttachedTpsl("TAKE_PROFIT_MARKET", *s.tpPrice)
+		if err != nil {
+			return res, err
+		}
+		m["takeProfit"] = j
+	}
+	if s.slPrice != nil {
+		j, err := bingxAttachedTpsl("STOP_MARKET", *s.slPrice)
+		if err != nil {
+			return res, err
+		}
+		m["stopLoss"] = j
+	}
+
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
@@ -234,6 +274,19 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return s.convert.convertPlaceOrder_extra(answ.Result), nil
+}
+
+// BingX rejects the nested stopPrice when it is a quoted string, so it goes out as a JSON number.
+func bingxAttachedTpsl(orderType, stopPrice string) (string, error) {
+	j, err := json.Marshal(struct {
+		Type        string      `json:"type"`
+		StopPrice   json.Number `json:"stopPrice"`
+		WorkingType string      `json:"workingType"`
+	}{orderType, json.Number(strings.TrimSpace(stopPrice)), "MARK_PRICE"})
+	if err != nil {
+		return "", err
+	}
+	return string(j), nil
 }
 
 type futures_placeOrder_Response_Extra struct {

@@ -294,12 +294,17 @@ func convertOrdersHistoryOKX(in []futures_ordersHistory_Response) (out []entity.
 			posSide = strings.ToUpper(posSide)
 		}
 
+		// A triggered TP/SL gets clOrdId "O<algoId>"; our marker lives in algoClOrdId.
+		clientOrderID := item.ClOrdId
+		if item.AlgoClOrdId != "" {
+			clientOrderID = item.AlgoClOrdId
+		}
+
 		out = append(out, entity.Futures_OrdersHistory{
 			Symbol:  item.InstId,
 			OrderID: item.OrdId,
-			// В обычной history клиентский ID ордера оставляем как есть.
 			// Для merge по algo используем PositionID как внутреннее поле связи.
-			ClientOrderID:  item.ClOrdId,
+			ClientOrderID:  clientOrderID,
 			PositionID:     item.AlgoId,
 			Side:           strings.ToUpper(item.Side),
 			PositionSide:   posSide,

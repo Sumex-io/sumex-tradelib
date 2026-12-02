@@ -3,6 +3,7 @@ package gateio
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"strings"
 
@@ -77,7 +78,12 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 			return res, e
 		}
 
-		res = append(res, convertGateioFinishedOrdersToHistory(orders)...)
+		fees, e := s.fetchOrderFees(ctx, opts...)
+		if e != nil {
+			return res, e
+		}
+
+		res = append(res, convertGateioFinishedOrdersToHistory(orders, fees)...)
 	}
 
 	// ---------------- 2) FINISHED TRIGGER / TP-SL ORDERS ----------------
@@ -116,22 +122,86 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	return res, nil
 }
 
+// fetchOrderFees sums my_trades fees per order: a finished order carries only the fee rates (mkfr/tkfr).
+func (s *futures_ordersHistory) fetchOrderFees(ctx context.Context, opts ...utils.RequestOption) (map[string]string, error) {
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: "/api/v4/futures/{settle}/my_trades",
+		SecType:  utils.SecTypeSigned,
+	}
+	r.Endpoint = strings.Replace(r.Endpoint, "{settle}", *s.settle, 1)
+
+	m := utils.Params{"limit": 1000}
+	if s.symbol != nil && *s.symbol != "" {
+		m["contract"] = *s.symbol
+	}
+	r.SetParams(m)
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	trades := []gateio_myTrade{}
+	if err := json.Unmarshal(data, &trades); err != nil {
+		return nil, err
+	}
+	return sumGateioFeesByOrder(trades), nil
+}
+
+type gateio_myTrade struct {
+	OrderID utils.NumString `json:"order_id"`
+	Fee     utils.NumString `json:"fee"`
+}
+
+func sumGateioFeesByOrder(trades []gateio_myTrade) map[string]string {
+	sums := make(map[string]*big.Rat, len(trades))
+	for _, t := range trades {
+		id := t.OrderID.String()
+		if id == "" {
+			continue
+		}
+		fee, ok := new(big.Rat).SetString(t.Fee.String())
+		if !ok {
+			continue
+		}
+		if sums[id] == nil {
+			sums[id] = new(big.Rat)
+		}
+		sums[id].Add(sums[id], fee)
+	}
+	out := make(map[string]string, len(sums))
+	for id, sum := range sums {
+		out[id] = trimRat(sum)
+	}
+	return out
+}
+
+func trimRat(r *big.Rat) string {
+	s := strings.TrimRight(strings.TrimRight(r.FloatString(12), "0"), ".")
+	if s == "" || s == "-0" {
+		return "0"
+	}
+	return s
+}
+
 type futures_ordersHistory_Response struct {
-	ID          int64   `json:"id"`
-	Contract    string  `json:"contract"`
-	Status      string  `json:"status"`
-	FinishAs    string  `json:"finish_as"`
-	Size        int64   `json:"size"`
-	Left        int64   `json:"left"`
-	Is_close    bool    `json:"is_close"`
-	Text        string  `json:"text"`
-	Mkfr        string  `json:"mkfr"`
-	Tkfr        string  `json:"tkfr"`
-	Price       string  `json:"price"`
-	Fill_price  string  `json:"fill_price"`
-	Create_time float64 `json:"create_time"`
-	Update_time float64 `json:"update_time"`
-	Finish_time float64 `json:"finish_time"`
+	ID           int64   `json:"id"`
+	Contract     string  `json:"contract"`
+	Status       string  `json:"status"`
+	FinishAs     string  `json:"finish_as"`
+	Size         int64   `json:"size"`
+	Left         int64   `json:"left"`
+	Is_close     bool    `json:"is_close"`
+	IsReduceOnly bool    `json:"is_reduce_only"`
+	AutoSize     string  `json:"auto_size"`
+	Text         string  `json:"text"`
+	Mkfr         string  `json:"mkfr"`
+	Tkfr         string  `json:"tkfr"`
+	Price        string  `json:"price"`
+	Fill_price   string  `json:"fill_price"`
+	Create_time  float64 `json:"create_time"`
+	Update_time  float64 `json:"update_time"`
+	Finish_time  float64 `json:"finish_time"`
 }
 
 type gateio_priceOrderHistory_Response struct {
@@ -168,7 +238,7 @@ type gateio_priceOrderTriggerHistory struct {
 	Price        string `json:"price"`
 }
 
-func convertGateioFinishedOrdersToHistory(answ []futures_ordersHistory_Response) (res []entity.Futures_OrdersHistory) {
+func convertGateioFinishedOrdersToHistory(answ []futures_ordersHistory_Response, fees map[string]string) (res []entity.Futures_OrdersHistory) {
 	for _, item := range answ {
 		if strings.ToLower(item.Status) != "finished" {
 			continue
@@ -177,12 +247,7 @@ func convertGateioFinishedOrdersToHistory(answ []futures_ordersHistory_Response)
 			continue
 		}
 
-		positionSide := "LONG"
-		side := "BUY"
-		if item.Size < 0 {
-			positionSide = "SHORT"
-			side = "SELL"
-		}
+		side, positionSide, closing := gateioOrderSides(item.Size, item.IsReduceOnly || item.Is_close, item.AutoSize)
 
 		sizeAbs := item.Size
 		if sizeAbs < 0 {
@@ -199,10 +264,11 @@ func convertGateioFinishedOrdersToHistory(answ []futures_ordersHistory_Response)
 			ExecutedSize:  utils.Int64ToString(sizeAbs),
 			Price:         item.Price,
 			ExecutedPrice: item.Fill_price,
-			Fee:           utils.FloatToStringAll(utils.StringToFloat(item.Mkfr) + utils.StringToFloat(item.Tkfr)),
+			Fee:           fees[utils.Int64ToString(item.ID)],
 			Status:        strings.ToUpper(item.Status),
 			CreateTime:    int64(item.Create_time * 1000.0),
 			UpdateTime:    int64(item.Update_time * 1000.0),
+			ReduceOnly:    closing,
 		})
 	}
 	return res

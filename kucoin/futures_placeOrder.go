@@ -29,6 +29,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -154,7 +173,7 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		// reduceOnly/closeOrder:
 		// - если size задан -> reduceOnly=true (частичное закрытие)
 		// - если size НЕ задан -> closeOrder=true (закрыть всё)
-		if s.size != nil && strings.TrimSpace(*s.size) != "" {
+		if s.size != nil && strings.TrimSpace(*s.size) != "" && (s.entirePosition == nil || !*s.entirePosition) {
 			m["size"] = *s.size
 			m["reduceOnly"] = true
 		} else {
@@ -252,6 +271,18 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 	if s.reduce != nil && *s.reduce == true {
 		m["reduceOnly"] = true
+	}
+
+	// st-orders is the regular order endpoint plus a TP leg (up) and an SL leg (down).
+	if s.tpPrice != nil || s.slPrice != nil {
+		r.Endpoint = "/api/v1/st-orders"
+		m["stopPriceType"] = "TP"
+		if s.tpPrice != nil {
+			m["triggerStopUpPrice"] = *s.tpPrice
+		}
+		if s.slPrice != nil {
+			m["triggerStopDownPrice"] = *s.slPrice
+		}
 	}
 
 	r.SetFormParams(m)
