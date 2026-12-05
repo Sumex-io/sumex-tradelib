@@ -138,11 +138,11 @@ func (c *FuturesClient) NewSetPositionMode() *futures_setPositionMode {
 }
 
 func (c *FuturesClient) NewGetMarginMode() *futures_getMarginMode {
-	return &futures_getMarginMode{callAPI: c.callAPI}
+	return &futures_getMarginMode{callAPI: c.callAPI, account: c.accountKey()}
 }
 
 func (c *FuturesClient) NewSetMarginMode() *futures_setMarginMode {
-	return &futures_setMarginMode{callAPI: c.callAPI}
+	return &futures_setMarginMode{callAPI: c.callAPI, account: c.accountKey()}
 }
 
 func (c *FuturesClient) NewGetBalance() *futures_getBalance {
@@ -177,10 +177,14 @@ func (c *FuturesClient) NewUserTrades() *futures_userTrades {
 	return &futures_userTrades{callAPI: c.callAPI}
 }
 
+func (c *FuturesClient) NewFundingHistory() *futures_fundingHistory {
+	return &futures_fundingHistory{callAPI: c.callAPI}
+}
+
 func (c *FuturesClient) NewGetLeverage() *futures_getLeverage {
-	return &futures_getLeverage{callAPI: c.callAPI}
+	return &futures_getLeverage{callAPI: c.callAPI, account: c.accountKey()}
 }
 
 func (c *FuturesClient) NewSetLeverage() *futures_setLeverage {
-	return &futures_setLeverage{callAPI: c.callAPI}
+	return &futures_setLeverage{callAPI: c.callAPI, account: c.accountKey()}
 }

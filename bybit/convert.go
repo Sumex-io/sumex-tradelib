@@ -326,6 +326,10 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 		case 2:
 			positionSide = "SHORT"
 		}
+		var attachedTp, attachedSl string
+		if !istp && !issl {
+			attachedTp, attachedSl = utils.PriceOrEmpty(item.TakeProfit), utils.PriceOrEmpty(item.StopLoss)
+		}
 		out = append(out, entity.Futures_OrdersList{
 			Symbol:        item.Symbol,
 			OrderID:       item.OrderId,
@@ -342,6 +346,9 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 			TpOrder:       istp,
 			SlOrder:       issl,
 			ReduceOnly:    closing,
+
+			TakeProfitPrice: attachedTp,
+			StopLossPrice:   attachedSl,
 		})
 	}
 	return out

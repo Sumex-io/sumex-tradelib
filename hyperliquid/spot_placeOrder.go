@@ -578,8 +578,10 @@ func decimalsFromTick(tick string) int {
 
 func ratToFixedTrim(x *big.Rat, decimals int) string {
 	s := x.FloatString(decimals)
-	s = strings.TrimRight(s, "0")
-	s = strings.TrimRight(s, ".")
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
 	if s == "" {
 		return "0"
 	}

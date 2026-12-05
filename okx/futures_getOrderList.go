@@ -85,9 +85,8 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 		res = append(res, s.convert.convertOrderList(dropInverse(answ.Result, func(o futures_orderList) string { return o.InstId }))...)
 	}
 
-	// 2) algo pending (TP/SL conditional), которые создавались через /trade/order-algo
-	// Важно: эти ордера НЕ попадают в orders-pending.
-	{
+	// 2) algo pending, which orders-pending never shows: conditional (separate TP/SL) and oco (TP+SL of a filled order)
+	for _, ordType := range []string{"conditional", "oco"} {
 		r := &utils.Request{
 			Method:   http.MethodGet,
 			Endpoint: "/api/v5/trade/orders-algo-pending",
@@ -96,7 +95,7 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 
 		m := utils.Params{
 			"instType": "SWAP",
-			"ordType":  "conditional", // TP/SL ветка в твоём placeOrder выставляет именно conditional
+			"ordType":  ordType,
 		}
 
 		if s.symbol != nil {
@@ -183,4 +182,6 @@ type futures_algoOrder struct {
 
 	// иногда встречаются альтернативные поля
 	TriggerPx string `json:"triggerPx"`
+
+	CloseFraction string `json:"closeFraction"`
 }

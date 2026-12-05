@@ -46,55 +46,20 @@ func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
 	return s
 }
 
+const ordersHistoryMaxLimit = 100
+
+var ordersHistoryMaxPages = 20
+
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
-	// ------------------------------------------------
-	// 1) Обычная история ордеров
-	// ------------------------------------------------
-	r1 := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/api/v2/mix/order/orders-history",
-		SecType:  utils.SecTypeSigned,
+	pageLimit := int64(ordersHistoryMaxLimit)
+	if s.limit != nil && *s.limit > 0 && *s.limit < pageLimit {
+		pageLimit = *s.limit
 	}
-
-	m1 := utils.Params{
-		"productType": "USDT-FUTURES",
-		"marginCoin":  "USDT",
-	}
-
-	if s.symbol != nil {
-		m1["symbol"] = *s.symbol
-	}
-	if s.limit != nil && *s.limit > 0 {
-		m1["limit"] = *s.limit
-	}
-	if s.startTime != nil {
-		m1["startTime"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m1["endTime"] = *s.endTime
-	}
-
-	r1.SetParams(m1)
-
-	data1, _, err := s.callAPI(ctx, r1, opts...)
-
+	executed, err := s.fetchExecuted(ctx, pageLimit, opts...)
 	if err != nil {
 		return res, err
 	}
-
-	var answ1 struct {
-		Result struct {
-			Orders []futures_ordersHistory_Response `json:"entrustedList"`
-		} `json:"data"`
-	}
-
-	err = json.Unmarshal(data1, &answ1)
-	if err != nil {
-		return res, err
-	}
-
-	out := convertOrdersHistoryBitget(answ1.Result.Orders)
-	return out, nil
+	return convertOrdersHistoryBitget(executed), nil
 
 	/*
 		// ------------------------------------------------
@@ -197,6 +162,87 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	*/
 }
 
+// Pages past unfilled orders so a full page of executed ones still means the window holds more.
+func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, limit int64, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
+	var out []futures_ordersHistory_Response
+	cursor := ""
+	for page := 0; ; page++ {
+		if page == ordersHistoryMaxPages {
+			utils.MarkTruncated(ctx)
+			break
+		}
+		m := utils.Params{
+			"productType": "USDT-FUTURES",
+			"marginCoin":  "USDT",
+			"limit":       ordersHistoryMaxLimit,
+		}
+		if s.symbol != nil {
+			m["symbol"] = *s.symbol
+		}
+		if s.startTime != nil {
+			m["startTime"] = *s.startTime
+		}
+		if s.endTime != nil {
+			m["endTime"] = *s.endTime
+		}
+		if cursor != "" {
+			m["idLessThan"] = cursor
+		}
+		r := &utils.Request{
+			Method:   http.MethodGet,
+			Endpoint: "/api/v2/mix/order/orders-history",
+			SecType:  utils.SecTypeSigned,
+		}
+		r.SetParams(m)
+
+		data, _, err := s.callAPI(ctx, r, opts...)
+		if err != nil {
+			return nil, err
+		}
+		var answ struct {
+			Result struct {
+				Orders []futures_ordersHistory_Response `json:"entrustedList"`
+				EndID  string                           `json:"endId"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(data, &answ); err != nil {
+			return nil, err
+		}
+		rows := answ.Result.Orders
+		for _, o := range rows {
+			if isExecutedBitgetOrder(o) {
+				out = append(out, o)
+			}
+		}
+		if len(rows) < ordersHistoryMaxLimit || int64(len(out)) >= limit {
+			break
+		}
+		next := answ.Result.EndID
+		if next == "" {
+			next = rows[len(rows)-1].OrderId
+		}
+		if next == "" || next == cursor {
+			utils.MarkTruncated(ctx)
+			break
+		}
+		cursor = next
+	}
+	if int64(len(out)) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func isExecutedBitgetOrder(o futures_ordersHistory_Response) bool {
+	switch strings.ToLower(o.Status) {
+	case "filled":
+		return true
+	case "canceled", "cancelled":
+		return utils.StringToFloat(o.BaseVolume) > 0
+	}
+	return false
+}
+
 type futures_ordersHistory_Response struct {
 	Symbol       string `json:"symbol"`
 	Size         string `json:"size"`
@@ -250,8 +296,7 @@ func convertOrdersHistoryBitget(in []futures_ordersHistory_Response) (out []enti
 	}
 
 	for _, item := range in {
-		status := strings.ToUpper(item.Status)
-		if status != "FILLED" {
+		if !isExecutedBitgetOrder(item) {
 			continue
 		}
 

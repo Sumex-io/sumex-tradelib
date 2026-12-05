@@ -41,16 +41,7 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-// Do derives position history from the fills that closed or reduced a position. Katana omits
-// `realizedPnL` on a fill "for open actions", so a non-empty RealizedPnL is an exact closing signal
-// — where the Hyperliquid connector has to approximate it with a heuristic.
-//
-// The closing filter necessarily runs client-side, AFTER Katana's own `limit` has capped the raw
-// response, so a single request would return roughly half a page on a normal open/close mix and a
-// pager would read that short page as end-of-data. fetchClosingFills pages the whole window
-// instead, and returns the NEWEST `target` matches already sorted newest-first — a pager holds
-// `start` fixed and narrows `end`, so it needs the most recent matches in the window, not the first
-// ones encountered scanning forward.
+// Do builds positions history from closing fills, filtered after Katana's limit, so the whole window is paged for the newest ones
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
 	wallet, err := s.resolveWallet(ctx, opts...)
 	if err != nil {
@@ -93,10 +84,11 @@ func fetchClosingFills(
 		return nil, err
 	}
 
+	held := flipHeldSizes(all)
 	closing := make([]katanaFill, 0, len(all))
 	for _, f := range all {
-		if strings.TrimSpace(f.RealizedPnL) != "" {
-			closing = append(closing, f)
+		if closesPosition(f) {
+			closing = append(closing, closedPart(f, held[f.FillId]))
 		}
 	}
 

@@ -1,6 +1,8 @@
 package okx
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
@@ -200,9 +202,14 @@ func (c *FuturesClient) NewPlaceOrder() *futures_placeOrder {
 }
 
 func (c *FuturesClient) NewOrdersHistory() *futures_ordersHistory {
-	return &futures_ordersHistory{callAPI: c.callAPI}
+	return &futures_ordersHistory{callAPI: c.callAPI, account: c.accountKey()}
 }
 
 func (c *FuturesClient) NewSignAuthStream() *signAuthStream {
 	return &signAuthStream{sec: c.secretKey}
+}
+
+func (c *FuturesClient) accountKey() string {
+	sum := sha256.Sum256([]byte(c.BaseURL + "\x00" + c.apiKey + "\x00" + c.secretKey + "\x00" + c.memo))
+	return hex.EncodeToString(sum[:])
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,6 +35,9 @@ type futures_placeOrder struct {
 	slOrder        *bool
 	entirePosition *bool
 }
+
+// 10 bps left IOC market orders unfilled whenever the book moved between the l2Book read and the order (live F13/F37).
+const perpMarketSlippageBps = int64(100)
 
 func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
 	s.tpPrice = &v
@@ -164,8 +168,11 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 		// Hyperliquid требует валидный p даже для trigger isMarket=true.
 		// Для SELL p должен быть <= triggerPx, для BUY p должен быть >= triggerPx.
-		_, _, book, err := s.getPerpL2Book(ctx, coin, opts...)
+		bestBid, bestAsk, book, err := s.getPerpL2Book(ctx, coin, opts...)
 		if err != nil {
+			return nil, err
+		}
+		if err := rejectCrossedTrigger(isBuy, isTP, triggerPx, bestBid, bestAsk); err != nil {
 			return nil, err
 		}
 
@@ -217,13 +224,11 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 				return nil, fmt.Errorf("hyperliquid futures placeOrder: empty l2Book for %s", coin)
 			}
 
-			slipBps := int64(10)
-
 			pxRef := bestAsk
-			bps := slipBps
+			bps := perpMarketSlippageBps
 			if !isBuy {
 				pxRef = bestBid
-				bps = -slipBps
+				bps = -perpMarketSlippageBps
 			}
 
 			px, err := mulPxBps(pxRef, bps)
@@ -429,6 +434,29 @@ func (s *futures_placeOrder) attachedTpsl(ctx context.Context, coin string, pare
 		})
 	}
 	return out, nil
+}
+
+func rejectCrossedTrigger(closeIsBuy, isTP bool, triggerPx, bestBid, bestAsk string) error {
+	var ref *big.Rat
+	for _, px := range []string{bestBid, bestAsk} {
+		if v, ok := new(big.Rat).SetString(px); ok {
+			if ref == nil {
+				ref = v
+			} else {
+				ref = new(big.Rat).Quo(new(big.Rat).Add(ref, v), big.NewRat(2, 1))
+			}
+		}
+	}
+	trigger, ok := new(big.Rat).SetString(triggerPx)
+	if ref == nil || !ok {
+		return nil
+	}
+	firesAbove := closeIsBuy != isTP
+	if firesAbove && trigger.Cmp(ref) > 0 || !firesAbove && trigger.Cmp(ref) < 0 {
+		return nil
+	}
+	kind := map[bool]string{true: "TP", false: "SL"}[isTP]
+	return fmt.Errorf("hyperliquid futures placeOrder: %s trigger %s is already crossed by the market (%s) and would close the open position at once; to arm it on a limit fill, send it as tpPrice/slPrice of that limit order", kind, triggerPx, ref.FloatString(8))
 }
 
 func resolvePerpAsset(

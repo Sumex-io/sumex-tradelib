@@ -406,20 +406,29 @@ func (c *futures_converts) convertPositions(in futures_clearinghouseState) (out 
 			markPrice = utils.FloatToStringAll(utils.StringToFloat(notional) / utils.StringToFloat(size))
 		}
 
+		// HL: maintenance margin is half the initial margin at max leverage.
+		maintenance := ""
+		if v, ok := new(big.Rat).SetString(notional); ok && item.Position.MaxLeverage > 0 {
+			v.Quo(v, big.NewRat(2*item.Position.MaxLeverage, 1))
+			maintenance = strings.TrimSuffix(strings.TrimRight(v.FloatString(18), "0"), ".")
+		}
+
 		out = append(out, entity.Futures_Positions{
-			Symbol:           coin + "/USDC",
-			PositionSide:     positionSide,
-			PositionSize:     size,
-			Leverage:         utils.Int64ToString(item.Position.Leverage.Value),
-			EntryPrice:       item.Position.EntryPx,
-			MarkPrice:        markPrice,
-			LiquidationPrice: strings.TrimSpace(item.Position.LiquidationPx),
-			UnRealizedProfit: item.Position.UnrealizedPnl,
-			Notional:         notional,
-			Margin:           strings.TrimSpace(item.Position.MarginUsed),
-			HedgeMode:        false,
-			MarginMode:       marginMode,
-			UpdateTime:       in.Time,
+			Symbol:            coin + "/USDC",
+			PositionSide:      positionSide,
+			PositionSize:      size,
+			Leverage:          utils.Int64ToString(item.Position.Leverage.Value),
+			EntryPrice:        item.Position.EntryPx,
+			MarkPrice:         markPrice,
+			LiquidationPrice:  strings.TrimSpace(item.Position.LiquidationPx),
+			UnRealizedProfit:  item.Position.UnrealizedPnl,
+			Notional:          notional,
+			Margin:            strings.TrimSpace(item.Position.MarginUsed),
+			MaintenanceMargin: maintenance,
+			FundingSinceOpen:  negatedDecimalString(item.Position.CumFunding.SinceOpen),
+			HedgeMode:         false,
+			MarginMode:        marginMode,
+			UpdateTime:        in.Time,
 		})
 	}
 	return out
@@ -608,6 +617,7 @@ func (c *futures_converts) convertFuturesUserTrades(in []hlUserFill) (out []enti
 			PositionSide:    hlFillPositionSide(item),
 			Price:           strings.TrimSpace(item.Px),
 			Qty:             strings.TrimSpace(item.Sz),
+			CloseQty:        hlFillCloseQty(item),
 			QuoteQty:        hlFillQuoteQty(item),
 			Commission:      strings.TrimSpace(item.Fee),
 			CommissionAsset: strings.TrimSpace(item.FeeToken),
@@ -653,6 +663,13 @@ func (c *futures_converts) convertCancelOrderSpot(_ spot_placeOrderResponse, oid
 func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutures) (out []entity.Futures_OrdersList) {
 	out = make([]entity.Futures_OrdersList, 0, len(in))
 
+	parentOf := make(map[int64]int64)
+	for _, o := range in {
+		for _, child := range o.Children {
+			parentOf[child.Oid] = o.Oid
+		}
+	}
+
 	for _, o := range in {
 		coin := strings.TrimSpace(o.Coin)
 		if coin == "" || strings.HasPrefix(coin, "@") {
@@ -672,27 +689,13 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 		tpOrder := false
 		slOrder := false
 
-		if o.IsTrigger {
-			rawType := strings.ToUpper(strings.TrimSpace(o.OrderType))
-			cond := strings.ToUpper(strings.TrimSpace(o.TriggerCondition))
-
-			// The trigger direction depends on the position side (a short's stop fires on
-			// "Price above"), so the order type decides first.
-			isTP := strings.Contains(rawType, "TAKE PROFIT")
-			isSL := strings.Contains(rawType, "STOP")
-			if !isTP && !isSL {
-				isTP = strings.Contains(cond, "PRICE ABOVE") || strings.Contains(cond, "TP") || strings.Contains(cond, "TAKE")
-				isSL = !isTP && (strings.Contains(cond, "PRICE BELOW") || strings.Contains(cond, "SL"))
-			}
-
-			switch {
-			case isTP:
-				typ = string(entity.OrderTypeTakeProfit)
-				tpOrder = true
-			case isSL:
-				typ = string(entity.OrderTypeStop)
-				slOrder = true
-			}
+		switch isTP, isSL := o.triggerKind(); {
+		case isTP:
+			typ = string(entity.OrderTypeTakeProfit)
+			tpOrder = true
+		case isSL:
+			typ = string(entity.OrderTypeStop)
+			slOrder = true
 		}
 
 		reduceOnly := o.ReduceOnly || tpOrder || slOrder
@@ -715,6 +718,11 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 			price = strings.TrimSpace(o.TriggerPx)
 		}
 
+		tp, sl := o.attachedTpSl()
+		parentOrderID := ""
+		if parent, ok := parentOf[o.Oid]; ok {
+			parentOrderID = strconv.FormatInt(parent, 10)
+		}
 		out = append(out, entity.Futures_OrdersList{
 			Symbol:        coin + "/USDC",
 			OrderID:       strconv.FormatInt(o.Oid, 10),
@@ -734,6 +742,10 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 			TpOrder:       tpOrder,
 			SlOrder:       slOrder,
 			ReduceOnly:    reduceOnly,
+
+			TakeProfitPrice: tp,
+			StopLossPrice:   sl,
+			ParentOrderID:   parentOrderID,
 		})
 	}
 
@@ -846,6 +858,19 @@ func hlFillQuoteQty(item hlUserFill) string {
 		return ""
 	}
 	return q
+}
+
+func hlFillCloseQty(item hlUserFill) string {
+	start := hlDecimal(item.StartPosition)
+	size := hlDecimal(absDecimalString(item.Sz))
+	isSell := strings.EqualFold(strings.TrimSpace(item.Side), "A")
+	if start.Sign() == 0 || size.Sign() == 0 || (start.Sign() > 0) != isSell {
+		return "0"
+	}
+	if held := new(big.Rat).Abs(start); held.Cmp(size) < 0 {
+		size = held
+	}
+	return hlDecimalString(size, hlHistorySizeDecimals)
 }
 
 func hlFillSide(side string) string {
@@ -1045,6 +1070,20 @@ func absDecimalString(s string) string {
 		return strings.TrimPrefix(s, "-")
 	}
 	return s
+}
+
+func negatedDecimalString(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "-") {
+		return strings.TrimPrefix(s, "-")
+	}
+	if utils.StringToFloat(s) == 0 {
+		return s
+	}
+	return "-" + s
 }
 
 // oneWayPositionSide: a reduce-only order closes the side opposite to its own.

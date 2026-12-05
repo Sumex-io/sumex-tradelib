@@ -82,6 +82,9 @@ type futures_clearinghouseState struct {
 			MarginUsed    string `json:"marginUsed"`
 			LiquidationPx string `json:"liquidationPx"`
 			MaxLeverage   int64  `json:"maxLeverage"`
+			CumFunding    struct {
+				SinceOpen string `json:"sinceOpen"`
+			} `json:"cumFunding"`
 		} `json:"position"`
 	} `json:"assetPositions"`
 	Time int64 `json:"time"`

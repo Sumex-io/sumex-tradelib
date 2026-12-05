@@ -1,6 +1,8 @@
 package gateio
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
@@ -180,7 +182,7 @@ func (c *FuturesClient) NewPositionsHistory() *futures_positionsHistory {
 }
 
 func (c *FuturesClient) NewOrdersHistory() *futures_ordersHistory {
-	return &futures_ordersHistory{callAPI: c.callAPI}
+	return &futures_ordersHistory{callAPI: c.callAPI, account: c.accountKey()}
 }
 
 func (c *FuturesClient) NewSignAuthStream() *signAuthStream {
@@ -193,4 +195,9 @@ func (c *FuturesClient) NewSetMarginMode() *futures_setMarginMode {
 
 func (c *FuturesClient) NewGetMarginMode() *futures_getMarginMode {
 	return &futures_getMarginMode{callAPI: c.callAPI}
+}
+
+func (c *FuturesClient) accountKey() string {
+	sum := sha256.Sum256([]byte(c.BaseURL + "\x00" + c.apiKey + "\x00" + c.secretKey))
+	return hex.EncodeToString(sum[:])
 }

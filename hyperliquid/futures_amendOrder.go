@@ -16,6 +16,7 @@ import (
 type futures_amendOrder struct {
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
 	convert futures_converts
+	user    string
 
 	symbol        *string
 	side          *entity.SideType
@@ -86,6 +87,12 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	oid, err := strconv.ParseInt(strings.TrimSpace(*s.orderID), 10, 64)
 	if err != nil || oid <= 0 {
 		return nil, fmt.Errorf("hyperliquid futures amendOrder: invalid orderID %q", *s.orderID)
+	}
+
+	if parent, err := s.openParentWithTpsl(ctx, oid, opts...); err != nil {
+		return nil, err
+	} else if parent != nil {
+		return s.replaceWithTpsl(ctx, asset, *parent, opts...)
 	}
 
 	isBuy := strings.EqualFold(string(*s.side), string(entity.SideTypeBuy))
@@ -164,6 +171,10 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		},
 	})
 
+	if newOid := s.oidByCloid(ctx, cloid, opts...); newOid > 0 {
+		oid = newOid
+	}
+
 	if len(res) == 0 {
 		res = append(res, entity.PlaceOrder{
 			OrderID: strconv.FormatInt(oid, 10),
@@ -178,5 +189,104 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		res[0].Ts = time.Now().UTC().UnixMilli()
 	}
 
+	return res, nil
+}
+
+// oidByCloid finds the order's id after modify: HL gives a modified order a new oid and its response does not carry it. Zero when unknown.
+func (s *futures_amendOrder) oidByCloid(ctx context.Context, cloid string, opts ...utils.RequestOption) int64 {
+	if cloid == "" || strings.TrimSpace(s.user) == "" {
+		return 0
+	}
+	r := &utils.Request{Method: http.MethodPost, Endpoint: "/info", SecType: utils.SecTypeNone}
+	b, _ := json.Marshal(map[string]interface{}{"type": "orderStatus", "user": s.user, "oid": cloid})
+	r.BodyString = string(b)
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return 0
+	}
+	var answ struct {
+		Status string `json:"status"`
+		Order  struct {
+			Order struct {
+				Oid int64 `json:"oid"`
+			} `json:"order"`
+		} `json:"order"`
+	}
+	if json.Unmarshal(data, &answ) != nil || answ.Status != "order" {
+		return 0
+	}
+	return answ.Order.Order.Oid
+}
+
+// modify addresses only the parent and HL does not document what happens to its normalTpsl children, so the group is re-placed whole.
+func (s *futures_amendOrder) openParentWithTpsl(ctx context.Context, oid int64, opts ...utils.RequestOption) (*hlFrontendOpenOrderFutures, error) {
+	if strings.TrimSpace(s.user) == "" {
+		return nil, nil
+	}
+	r := &utils.Request{Method: http.MethodPost, Endpoint: "/info", SecType: utils.SecTypeNone}
+	b, _ := json.Marshal(map[string]interface{}{"type": "frontendOpenOrders", "user": s.user})
+	r.BodyString = string(b)
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	var open []hlFrontendOpenOrderFutures
+	if err := json.Unmarshal(data, &open); err != nil {
+		return nil, err
+	}
+	for i := range open {
+		if open[i].Oid != oid {
+			continue
+		}
+		if tp, sl := open[i].attachedTpSl(); tp != "" || sl != "" {
+			return &open[i], nil
+		}
+		return nil, nil
+	}
+	return nil, nil
+}
+
+func (s *futures_amendOrder) replaceWithTpsl(ctx context.Context, asset int, parent hlFrontendOpenOrderFutures, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
+	tp, sl := parent.attachedTpSl()
+	place := &futures_placeOrder{callAPI: s.callAPI}
+	place.Symbol(strings.TrimSpace(*s.symbol)).
+		Side(*s.side).
+		Size(strings.TrimSpace(*s.newSize)).
+		Price(strings.TrimSpace(*s.newPrice)).
+		OrderType(entity.OrderTypeLimit).
+		Reduce(parent.ReduceOnly || (s.reduce != nil && *s.reduce))
+	if tp != "" {
+		place.TpPrice(tp)
+	}
+	if sl != "" {
+		place.SlPrice(sl)
+	}
+	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {
+		place.ClientOrderID(*s.clientOrderID)
+	}
+
+	cancels := []spotCancelOrderItem{{A: asset, O: parent.Oid}}
+	for _, child := range parent.Children {
+		cancels = append(cancels, spotCancelOrderItem{A: asset, O: child.Oid})
+	}
+	b, _ := json.Marshal(spotCancelOrderAction{Type: "cancel", Cancels: cancels})
+	r := &utils.Request{Method: http.MethodPost, Endpoint: "/exchange", SecType: utils.SecTypeSigned}
+	r.BodyString = string(b)
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	answ := spot_placeOrderResponse{}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
+	}
+	if len(answ.Response.Data.Statuses) == 0 || strings.TrimSpace(answ.Response.Data.Statuses[0].Error) != "" {
+		return nil, &aPIError{Raw: data}
+	}
+
+	res, err := place.Do(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("hyperliquid futures amendOrder: order %d was canceled but its replacement failed: %w", parent.Oid, err)
+	}
 	return res, nil
 }

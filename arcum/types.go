@@ -123,6 +123,9 @@ type positionRow struct {
 	AverageOpenPrice num    `json:"average_open_price"`
 	MarkPrice        num    `json:"mark_price"`
 	UnsettledPnl     num    `json:"unsettled_pnl"`
+	EstLiqPrice      num    `json:"est_liq_price"`
+	IMR              num    `json:"imr"`
+	MMR              num    `json:"mmr"`
 	// Margin is the margin allocated to an ISOLATED position, held outside the USDC holding.
 	Margin     num    `json:"margin"`
 	Leverage   num    `json:"leverage"`
@@ -193,6 +196,11 @@ type algoOrderRow struct {
 	IsActivated     *flexBool      `json:"is_activated"`
 	AlgoStatus      string         `json:"algo_status"`
 	ReduceOnly      bool           `json:"reduce_only"`
+	ExecutedQty     num            `json:"total_executed_quantity"`
+	AvgExecPrice    num            `json:"average_executed_price"`
+	TotalFee        num            `json:"total_fee"`
+	FeeAsset        string         `json:"fee_asset"`
+	TriggerTime     num            `json:"trigger_time"`
 	MarginMode      string         `json:"margin_mode"`
 	CreatedTime     num            `json:"created_time"`
 	UpdatedTime     num            `json:"updated_time"`
@@ -263,4 +271,9 @@ type marginModeRow struct {
 type placeOrderResponse struct {
 	OrderID       num        `json:"order_id"`
 	ClientOrderID flexString `json:"client_order_id"`
+	// An algo order answers with its root first in rows, not at the top level.
+	Rows []struct {
+		OrderID       num        `json:"order_id"`
+		ClientOrderID flexString `json:"client_order_id"`
+	} `json:"rows"`
 }

@@ -66,8 +66,10 @@ var defaultTransport = &http.Transport{
 	TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 }
 
+const defaultRequestTimeout = 6 * time.Second
+
 var defaultHTTPClient = &http.Client{
-	Timeout:   6 * time.Second,
+	Timeout:   defaultRequestTimeout,
 	Transport: defaultTransport,
 }
 
@@ -302,12 +304,22 @@ func (c *Request) DoFunc(req *http.Request) (*http.Response, error) {
 			log.Println("DoFunc: invalid proxy:", err)
 		} else {
 			client := &http.Client{
-				Timeout:   6 * time.Second,
+				Timeout:   defaultRequestTimeout,
 				Transport: cloneDefaultTransportWithProxy(proxyURL),
 			}
-			return doWithClient(client, req)
+			return doWithClient(withHostTimeout(client, req.URL), req)
 		}
 	}
 
-	return doWithClient(defaultHTTPClient, req)
+	return doWithClient(withHostTimeout(defaultHTTPClient, req.URL), req)
+}
+
+func withHostTimeout(client *http.Client, u *url.URL) *http.Client {
+	timeout, ok := requestTimeouts[u.Scheme+"://"+u.Host]
+	if !ok || client.Timeout == timeout {
+		return client
+	}
+	c := *client
+	c.Timeout = timeout
+	return &c
 }

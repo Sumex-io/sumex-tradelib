@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,7 +121,36 @@ func (c *transport) httpClientFor() (*http.Client, error) {
 	}, nil
 }
 
+// The perp-api rate limit rejects the request outright, so sending it again after the hinted pause cannot duplicate an order.
 func (c *transport) callAPI(ctx context.Context, r *request) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, err := c.callOnce(ctx, r)
+		var e apiError
+		if attempt >= rateLimitRetries || !errors.As(err, &e) || e.StatusCode != http.StatusTooManyRequests {
+			return data, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(retryAfter(e.Message)):
+		}
+	}
+}
+
+const rateLimitRetries = 2
+
+var retryAfterSeconds = regexp.MustCompile(`try again in (\d+) second`)
+
+func retryAfter(message string) time.Duration {
+	if m := retryAfterSeconds.FindStringSubmatch(message); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 3 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return time.Second
+}
+
+func (c *transport) callOnce(ctx context.Context, r *request) ([]byte, error) {
 	if c.BaseURL == "" {
 		return nil, errHostNotConfigured
 	}

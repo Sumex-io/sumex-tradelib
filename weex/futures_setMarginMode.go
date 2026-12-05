@@ -12,6 +12,7 @@ import (
 
 type futures_setMarginMode struct {
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
+	account string
 
 	symbol     *string
 	marginMode *entity.MarginModeType
@@ -28,6 +29,7 @@ func (s *futures_setMarginMode) MarginMode(marginMode entity.MarginModeType) *fu
 }
 
 func (s *futures_setMarginMode) Do(ctx context.Context, opts ...utils.RequestOption) (res entity.Futures_MarginMode, err error) {
+	defer forgetSymbolConfig(s.account)
 	if s.symbol == nil || *s.symbol == "" {
 		return res, errors.New("symbol is required")
 	}

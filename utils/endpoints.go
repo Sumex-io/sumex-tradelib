@@ -1,5 +1,7 @@
 package utils
 
+import "time"
+
 var (
 	Binance_spot          = "https://api.binance.com"
 	Binance_futures       = "https://fapi.binance.com"
@@ -43,6 +45,12 @@ var (
 	OKXFutureWsPublicUrl  = "wss://ws.okx.com:8443/ws/v5/public"
 	OKXFutureWsPrivateUrl = "wss://ws.okx.com:8443/ws/v5/private"
 )
+
+// Per-request timeout by base URL for venues slower than the shared default; Gate takes 1.5-1.8s a request.
+var requestTimeouts = map[string]time.Duration{
+	Gateio_spot:    20 * time.Second,
+	Gateio_futures: 20 * time.Second,
+}
 
 func GetEndpoint(trade string) string {
 	switch trade {

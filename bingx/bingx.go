@@ -175,9 +175,9 @@ func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {
 	return &futures_cancelOrder{callAPI: c.callAPI}
 }
 
-// func (c *FuturesClient) NewAmendOrder() *futures_amendOrder {
-// 	return &futures_amendOrder{callAPI: c.callAPI}
-// }
+func (c *FuturesClient) NewAmendOrder() *futures_amendOrder {
+	return &futures_amendOrder{callAPI: c.callAPI}
+}
 
 func (c *FuturesClient) NewGetOrderList() *futures_getOrderList {
 	return &futures_getOrderList{callAPI: c.callAPI}
@@ -193,6 +193,10 @@ func (c *FuturesClient) NewOrdersHistory() *futures_ordersHistory {
 
 func (c *FuturesClient) NewPositionsHistory() *futures_positionsHistory {
 	return &futures_positionsHistory{callAPI: c.callAPI}
+}
+
+func (c *FuturesClient) NewFundingHistory() *futures_fundingHistory {
+	return &futures_fundingHistory{callAPI: c.callAPI}
 }
 
 func (c *FuturesClient) NewGetListenKey() *futures_getListenKey {

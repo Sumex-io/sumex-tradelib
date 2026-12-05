@@ -111,6 +111,8 @@ type futures_PositionsHistory_Response struct {
 	Pnl_fee     string `json:"pnl_fee"`
 	Pnl_fund    string `json:"pnl_fund"`
 	Leverage    string `json:"leverage"`
+	// Leverage is "0" for a cross position; lever carries the one it was held at.
+	Lever string `json:"lever"`
 
 	First_open_time int64 `json:"first_open_time"`
 	Time            int64 `json:"time"`

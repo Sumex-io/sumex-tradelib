@@ -2276,3 +2276,66 @@ func TestGetInstrumentsInfoSendsNoCredentialsOnThePublicMarketsEndpoint(t *testi
 		t.Fatalf("KP-HMAC-SIGNATURE = %q, want it absent on a public endpoint", gotSignature)
 	}
 }
+
+func TestFillActionDecidesClosing(t *testing.T) {
+	cases := []struct {
+		name                       string
+		fill                       katanaFill
+		closes                     bool
+		historySide, tradeSide, cq string
+	}{
+		{"open long carries minus fee as pnl", katanaFill{Action: "open", Side: "buy", Position: "long", Quantity: "2", RealizedPnL: "-0.01"}, false, "LONG", "LONG", "0"},
+		{"open short", katanaFill{Action: "open", Side: "sell", Position: "short", Quantity: "2", RealizedPnL: "-0.01"}, false, "SHORT", "SHORT", "0"},
+		{"full close of a long", katanaFill{Action: "close", Side: "sell", Position: "none", Quantity: "2", RealizedPnL: "0.5"}, true, "LONG", "LONG", "2"},
+		{"partial close of a long", katanaFill{Action: "close", Side: "sell", Position: "long", Quantity: "1", RealizedPnL: "0.2"}, true, "LONG", "LONG", "1"},
+		{"full close of a short", katanaFill{Action: "close", Side: "buy", Position: "none", Quantity: "2", RealizedPnL: "0.5"}, true, "SHORT", "SHORT", "2"},
+		{"flip long to short", katanaFill{Action: "closeAndOpen", Side: "sell", Position: "short", Quantity: "4", RealizedPnL: "-0.01"}, true, "LONG", "BOTH", ""},
+		{"flip short to long", katanaFill{Action: "closeAndOpen", Side: "buy", Position: "long", Quantity: "4", RealizedPnL: "-0.01"}, true, "SHORT", "BOTH", ""},
+		{"no action, pnl present", katanaFill{Side: "sell", Position: "short", Quantity: "1", RealizedPnL: "3"}, true, "LONG", "SHORT", ""},
+		{"no action, no pnl", katanaFill{Side: "buy", Position: "long", Quantity: "1"}, false, "SHORT", "LONG", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := closesPosition(c.fill); got != c.closes {
+				t.Fatalf("closesPosition = %v, want %v", got, c.closes)
+			}
+			if c.closes {
+				if got := toPositionHistory(c.fill, "10").PositionSide; got != c.historySide {
+					t.Fatalf("history PositionSide = %q, want %q", got, c.historySide)
+				}
+			}
+			trade := toUserTrade(c.fill)
+			if trade.PositionSide != c.tradeSide || trade.CloseQty != c.cq {
+				t.Fatalf("user trade side/closeQty = %q/%q, want %q/%q", trade.PositionSide, trade.CloseQty, c.tradeSide, c.cq)
+			}
+		})
+	}
+}
+
+func TestToUserTradeLeavesRealFlipClosedSizeUnstated(t *testing.T) {
+	cases := []struct {
+		name, raw string
+		want      entity.Futures_UserTrades
+	}{
+		{"2026-12-02 10:06 sell 400 on a long 200", `{"fillId":"000000ba-0000-3000-8000-000000000000","price":"0.05893000","quantity":"400.00000000","quoteQuantity":"23.57200000","realizedPnL":"-0.01119308","time":1796205996953,"makerSide":"buy","sequence":230177,"market":"DOGE-USD","orderId":"00000017-0000-1000-8000-000000000000","clientOrderId":"B:1I60htuvsumexhKmMbthBL1","side":"sell","fee":"0.00919308","builderFee":"0.00471440","liquidity":"taker","action":"closeAndOpen","position":"short","type":"market","txStatus":"mined"}`,
+			entity.Futures_UserTrades{TradeID: "000000ba-0000-3000-8000-000000000000", OrderID: "00000017-0000-1000-8000-000000000000", Symbol: "DOGE-USD", Side: "SELL", PositionSide: "BOTH", CloseQty: "", Price: "0.05893000", Qty: "400.00000000", QuoteQty: "23.57200000", Commission: "0.00919308", CommissionAsset: "USDC", RealisedProfit: "-0.01119308", BuilderFee: "0.00471440", Time: 1796205996953}},
+		{"2026-12-03 13:02 sell 400 on a long 200", `{"fillId":"000000cf-0000-3000-8000-000000000000","price":"0.05361000","quantity":"400.00000000","quoteQuantity":"21.44400000","realizedPnL":"-0.01236316","time":1796302942938,"makerSide":"buy","sequence":230883,"market":"DOGE-USD","orderId":"00000119-0000-1000-8000-000000000000","clientOrderId":"B:1I60htuvsumex8P2wNuwXE0","side":"sell","fee":"0.00836316","builderFee":"0.00428880","liquidity":"taker","action":"closeAndOpen","position":"short","type":"market","txStatus":"mined"}`,
+			entity.Futures_UserTrades{TradeID: "000000cf-0000-3000-8000-000000000000", OrderID: "00000119-0000-1000-8000-000000000000", Symbol: "DOGE-USD", Side: "SELL", PositionSide: "BOTH", CloseQty: "", Price: "0.05361000", Qty: "400.00000000", QuoteQty: "21.44400000", Commission: "0.00836316", CommissionAsset: "USDC", RealisedProfit: "-0.01236316", BuilderFee: "0.00428880", Time: 1796302942938}},
+		{"2026-12-03 14:09 sell 400 on a long 200", `{"fillId":"00000021-0000-3000-8000-000000000000","price":"0.05530000","quantity":"400.00000000","quoteQuantity":"22.12000000","realizedPnL":"-0.01662680","time":1796306982502,"makerSide":"buy","sequence":230959,"market":"DOGE-USD","orderId":"0000004a-0000-1000-8000-000000000000","clientOrderId":"B:1I60htuvsumexY50reUqxT1","side":"sell","fee":"0.00862680","builderFee":"0.00442400","liquidity":"taker","action":"closeAndOpen","position":"short","type":"market","txStatus":"mined"}`,
+			entity.Futures_UserTrades{TradeID: "00000021-0000-3000-8000-000000000000", OrderID: "0000004a-0000-1000-8000-000000000000", Symbol: "DOGE-USD", Side: "SELL", PositionSide: "BOTH", CloseQty: "", Price: "0.05530000", Qty: "400.00000000", QuoteQty: "22.12000000", Commission: "0.00862680", CommissionAsset: "USDC", RealisedProfit: "-0.01662680", BuilderFee: "0.00442400", Time: 1796306982502}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var fill katanaFill
+			if err := json.Unmarshal([]byte(c.raw), &fill); err != nil {
+				t.Fatal(err)
+			}
+			if got := toUserTrade(fill); got != c.want {
+				t.Fatalf("toUserTrade = %+v, want %+v", got, c.want)
+			}
+			if !closesPosition(fill) {
+				t.Fatal("a flip must still count as closing")
+			}
+		})
+	}
+}

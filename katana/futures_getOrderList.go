@@ -39,9 +39,28 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 		return res, err
 	}
 
-	nonce, _, err := newNonce()
+	marketFilter := ""
+	if s.symbol != nil {
+		marketFilter = strings.TrimSpace(*s.symbol)
+	}
+
+	answ, err := fetchOpenOrders(ctx, s.callAPI, wallet, marketFilter, opts...)
 	if err != nil {
 		return res, err
+	}
+
+	return s.convert.convertOrderList(answ), nil
+}
+
+func fetchOpenOrders(
+	ctx context.Context,
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
+	wallet, market string,
+	opts ...utils.RequestOption,
+) ([]katanaOrder, error) {
+	nonce, _, err := newNonce()
+	if err != nil {
+		return nil, err
 	}
 
 	r := &utils.Request{
@@ -54,26 +73,22 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 		"wallet": wallet,
 		"closed": "false",
 	})
-
-	marketFilter := ""
-	if s.symbol != nil && strings.TrimSpace(*s.symbol) != "" {
-		marketFilter = strings.TrimSpace(*s.symbol)
-		r.SetParam("market", marketFilter)
+	if market != "" {
+		r.SetParam("market", market)
 	}
 	r.SetParam("limit", strconv.Itoa(katanaOrdersPageCap))
 
-	data, _, err := s.callAPI(ctx, r, opts...)
+	data, _, err := callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ []katanaOrder
 	if err := json.Unmarshal(data, &answ); err != nil {
-		return res, err
+		return nil, err
 	}
 	if len(answ) >= katanaOrdersPageCap {
-		log.Printf("katana: GET /v1/orders returned a full %d-order page for wallet=%s market=%q; any further open orders are NOT in this response", katanaOrdersPageCap, wallet, marketFilter)
+		log.Printf("katana: GET /v1/orders returned a full %d-order page for wallet=%s market=%q; any further open orders are NOT in this response", katanaOrdersPageCap, wallet, market)
 	}
-
-	return s.convert.convertOrderList(answ), nil
+	return answ, nil
 }

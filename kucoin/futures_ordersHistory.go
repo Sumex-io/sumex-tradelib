@@ -168,15 +168,38 @@ func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, opts ...uti
 	return answ.Result.Items, nil
 }
 
+const (
+	futuresFillsPageSize = 1000
+	futuresFillsMaxPages = 10
+)
+
 // fetchFills reads the fills of the same window: the done-orders list carries no fee.
 func (s *futures_ordersHistory) fetchFills(ctx context.Context, opts ...utils.RequestOption) ([]futures_userTrade, error) {
+	var fills []futures_userTrade
+	for page := 1; page <= futuresFillsMaxPages; page++ {
+		items, err := s.fetchFillsPage(ctx, page, opts...)
+		if err != nil {
+			return nil, err
+		}
+		fills = append(fills, items...)
+		if len(items) < futuresFillsPageSize {
+			break
+		}
+		if page == futuresFillsMaxPages {
+			utils.MarkTruncated(ctx)
+		}
+	}
+	return fills, nil
+}
+
+func (s *futures_ordersHistory) fetchFillsPage(ctx context.Context, page int, opts ...utils.RequestOption) ([]futures_userTrade, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v1/fills",
 		SecType:  utils.SecTypeSigned,
 	}
 
-	m := utils.Params{"pageSize": 1000}
+	m := utils.Params{"pageSize": futuresFillsPageSize, "currentPage": page}
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}

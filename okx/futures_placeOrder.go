@@ -190,6 +190,16 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 			m["tag"] = s.brokerID
 		}
 
+		if s.entirePosition != nil && *s.entirePosition && s.price != nil {
+			existing, err := s.findWholePositionAlgo(ctx, m, opts...)
+			if err != nil {
+				return res, err
+			}
+			if existing != nil {
+				return s.addLegToWholePositionAlgo(ctx, existing, isTP, *s.price, opts...)
+			}
+		}
+
 		r.SetFormParams(m)
 
 		data, _, err := s.callAPI(ctx, r, opts...)

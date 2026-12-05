@@ -1,0 +1,131 @@
+package bingx
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/Sumex-io/sumex-tradelib/entity"
+	"github.com/Sumex-io/sumex-tradelib/utils"
+)
+
+// BingX has no native amend: the order is re-placed, carrying over the TP/SL attached to it.
+type futures_amendOrder struct {
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
+
+	symbol        *string
+	orderID       *string
+	newSize       *string
+	newPrice      *string
+	clientOrderID *string
+}
+
+func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
+	s.symbol = &symbol
+	return s
+}
+
+func (s *futures_amendOrder) OrderID(orderID string) *futures_amendOrder {
+	s.orderID = &orderID
+	return s
+}
+
+func (s *futures_amendOrder) NewSize(newSize string) *futures_amendOrder {
+	s.newSize = &newSize
+	return s
+}
+
+func (s *futures_amendOrder) NewPrice(newPrice string) *futures_amendOrder {
+	s.newPrice = &newPrice
+	return s
+}
+
+func (s *futures_amendOrder) ClientOrderID(clientOrderID string) *futures_amendOrder {
+	s.clientOrderID = &clientOrderID
+	return s
+}
+
+func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
+	if s.symbol == nil || strings.TrimSpace(*s.symbol) == "" {
+		return nil, fmt.Errorf("bingx futures amendOrder: symbol is required")
+	}
+	if s.orderID == nil || strings.TrimSpace(*s.orderID) == "" {
+		return nil, fmt.Errorf("bingx futures amendOrder: orderID is required")
+	}
+	if s.newPrice == nil || strings.TrimSpace(*s.newPrice) == "" {
+		return nil, fmt.Errorf("bingx futures amendOrder: newPrice is required")
+	}
+	symbol := strings.TrimSpace(*s.symbol)
+	orderID := strings.TrimSpace(*s.orderID)
+
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/openApi/swap/v2/trade/openOrders", SecType: utils.SecTypeSigned}
+	r.SetParams(utils.Params{"symbol": symbol})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	var answ struct {
+		Result futures_orderList `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
+	}
+
+	idx := -1
+	for i, o := range answ.Result.Orders {
+		if strconv.FormatInt(o.OrderId, 10) == orderID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("bingx futures amendOrder: order %s is not open on %s", orderID, symbol)
+	}
+	o := answ.Result.Orders[idx]
+	if !strings.EqualFold(o.Type, string(entity.OrderTypeLimit)) {
+		return nil, fmt.Errorf("bingx futures amendOrder: only LIMIT orders can be amended, order %s is %s", orderID, o.Type)
+	}
+
+	size := o.OrigQty
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		size = strings.TrimSpace(*s.newSize)
+	}
+	positionSide := strings.ToUpper(strings.TrimSpace(o.PositionSide))
+	if positionSide == "" {
+		positionSide = string(entity.PositionSideTypeBoth)
+	}
+	hedge := positionSide != string(entity.PositionSideTypeBoth)
+
+	place := &futures_placeOrder{callAPI: s.callAPI}
+	place.Symbol(symbol).
+		Side(entity.SideType(strings.ToUpper(o.Side))).
+		Size(size).
+		Price(strings.TrimSpace(*s.newPrice)).
+		OrderType(entity.OrderTypeLimit).
+		HedgeMode(hedge).
+		PositionSide(entity.PositionSideType(positionSide))
+	if !hedge && o.ReduceOnly {
+		place.Reduce(true)
+	}
+	if tp := o.TakeProfit.price(); tp != "" {
+		place.TpPrice(tp)
+	}
+	if sl := o.StopLoss.price(); sl != "" {
+		place.SlPrice(sl)
+	}
+	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {
+		place.ClientOrderID(strings.TrimSpace(*s.clientOrderID))
+	}
+
+	if _, err := (&futures_cancelOrder{callAPI: s.callAPI}).Symbol(symbol).OrderID(orderID).Do(ctx, opts...); err != nil {
+		return nil, err
+	}
+	res, err = place.Do(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("bingx futures amendOrder: order %s was canceled but its replacement failed: %w", orderID, err)
+	}
+	return res, nil
+}

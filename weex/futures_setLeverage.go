@@ -13,11 +13,14 @@ import (
 type futures_setLeverage struct {
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
 	convert futures_converts
+	account string
 
-	symbol       *string
-	leverage     *string
-	positionSide *entity.PositionSideType
-	marginMode   *entity.MarginModeType
+	symbol        *string
+	leverage      *string
+	longLeverage  *string
+	shortLeverage *string
+	positionSide  *entity.PositionSideType
+	marginMode    *entity.MarginModeType
 }
 
 func (s *futures_setLeverage) Symbol(symbol string) *futures_setLeverage {
@@ -27,6 +30,16 @@ func (s *futures_setLeverage) Symbol(symbol string) *futures_setLeverage {
 
 func (s *futures_setLeverage) Leverage(leverage string) *futures_setLeverage {
 	s.leverage = &leverage
+	return s
+}
+
+func (s *futures_setLeverage) LongLeverage(leverage string) *futures_setLeverage {
+	s.longLeverage = &leverage
+	return s
+}
+
+func (s *futures_setLeverage) ShortLeverage(leverage string) *futures_setLeverage {
+	s.shortLeverage = &leverage
 	return s
 }
 
@@ -41,10 +54,15 @@ func (s *futures_setLeverage) PositionSide(positionSide entity.PositionSideType)
 }
 
 func (s *futures_setLeverage) Do(ctx context.Context, opts ...utils.RequestOption) (res entity.Futures_Leverage, err error) {
+	defer forgetSymbolConfig(s.account)
 	if s.symbol == nil || *s.symbol == "" {
 		return res, errors.New("symbol is required")
 	}
-	if s.leverage == nil || *s.leverage == "" {
+	long, short, perSide := s.sides()
+	if perSide && (s.marginMode == nil || *s.marginMode != entity.MarginModeTypeIsolated) {
+		return res, errors.New("WEEX: separate long/short leverage is supported only in isolated margin; cross margin uses one crossLeverage for both sides")
+	}
+	if !perSide && (s.leverage == nil || *s.leverage == "") {
 		return res, errors.New("leverage is required")
 	}
 
@@ -64,8 +82,15 @@ func (s *futures_setLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 			m["crossLeverage"] = *s.leverage
 		case entity.MarginModeTypeIsolated:
 			m["marginType"] = "ISOLATED"
-			m["isolatedLongLeverage"] = *s.leverage
-			m["isolatedShortLeverage"] = *s.leverage
+			if !perSide {
+				long, short = *s.leverage, *s.leverage
+			}
+			if long != "" {
+				m["isolatedLongLeverage"] = long
+			}
+			if short != "" {
+				m["isolatedShortLeverage"] = short
+			}
 		default:
 			return res, errors.New("unsupported margin mode")
 		}
@@ -84,4 +109,22 @@ func (s *futures_setLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 	}
 
 	return s.convert.convertLeverage([]futures_leverage{answ}), nil
+}
+
+func (s *futures_setLeverage) sides() (long, short string, perSide bool) {
+	if s.longLeverage != nil {
+		long = *s.longLeverage
+	}
+	if s.shortLeverage != nil {
+		short = *s.shortLeverage
+	}
+	if long == "" && short == "" {
+		return "", "", false
+	}
+	if long != "" && short != "" && utils.StringToFloat(long) == utils.StringToFloat(short) {
+		lev := long
+		s.leverage = &lev
+		return "", "", false
+	}
+	return long, short, true
 }

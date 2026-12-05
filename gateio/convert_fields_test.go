@@ -61,7 +61,7 @@ func TestFinishedOrdersHistoryFeeAndSide(t *testing.T) {
 		{"102", "SELL", "LONG", "0.002364", true},
 		{"103", "SELL", "LONG", "", true},
 	}
-	out := convertGateioFinishedOrdersToHistory(orders, sumGateioFeesByOrder(trades))
+	out := convertGateioFinishedOrdersToHistory(orders, sumGateioFillsByOrder(trades))
 	if len(out) != len(cases) {
 		t.Fatalf("expected %d rows, got %d", len(cases), len(out))
 	}
