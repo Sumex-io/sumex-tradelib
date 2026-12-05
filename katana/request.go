@@ -128,19 +128,36 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 	}
 
 	opts = append(opts, createFullURL, createBody, createSign, createHeaders)
-	if err := r.ParseRequest(opts...); err != nil {
-		return []byte{}, &http.Header{}, err
+	baseHeader := r.Header
+	build := func() (*http.Request, error) {
+		r.Header, r.TmpApi, r.TmpSig = baseHeader, c.apiKey, c.secretKey
+		if err := r.ParseRequest(opts...); err != nil {
+			return nil, err
+		}
+		c.debug("FullURL %s\n", r.FullURL)
+		c.debug("Body %s\n", r.BodyString)
+		req, err := http.NewRequestWithContext(ctx, r.Method, r.FullURL, r.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Header = r.Header
+		return req, nil
 	}
-
-	c.debug("FullURL %s\n", r.FullURL)
-	c.debug("Body %s\n", r.BodyString)
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
+	req, err := build()
 	if err != nil {
 		return []byte{}, &http.Header{}, err
 	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
+	// Katana rejects a reused nonce, so a retried read gets a fresh one and a new signature.
+	if r.Query.Get("nonce") != "" {
+		r.Renew = func() (*http.Request, error) {
+			nonce, _, err := newNonce()
+			if err != nil {
+				return nil, err
+			}
+			r.Query.Set("nonce", nonce)
+			return build()
+		}
+	}
 
 	res, err := r.DoFunc(req)
 	if err != nil {

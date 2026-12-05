@@ -214,3 +214,15 @@ func TestOrdersHistoryMarksTruncationWhenAFullPageGivesNoNextCursor(t *testing.T
 		}
 	}
 }
+
+// The TP/SL poll asks briefly: one read, the executed orders of the newest page, as before paging existed.
+func TestBriefOrdersHistoryReadsOnePage(t *testing.T) {
+	f := newFakeBitgetHistory(150, filledOr(func(i int) bool { return i < 100 && i%4 == 0 }))
+	rows, err := (&futures_ordersHistory{callAPI: f.serve}).Brief(true).StartTime(testNow - 86_400_000).EndTime(testNow).Limit(100).Do(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.queries) != 1 || len(rows) != 75 {
+		t.Fatalf("queries %d, rows %d; want one read giving the 75 executed orders of the first page", len(f.queries), len(rows))
+	}
+}

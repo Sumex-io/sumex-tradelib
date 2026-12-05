@@ -23,6 +23,7 @@ type futures_ordersHistory struct {
 	category  *string
 
 	orderID *string
+	brief   bool
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -62,6 +63,12 @@ func (s *futures_ordersHistory) Cursor(cursor string) *futures_ordersHistory {
 
 func (s *futures_ordersHistory) OrderID(orderID string) *futures_ordersHistory {
 	s.orderID = &orderID
+	return s
+}
+
+// Brief skips the closed-PnL leverage lookup: the TP/SL poll takes leverage from the open position.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
 	return s
 }
 
@@ -116,7 +123,9 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	}
 
 	res = s.convert.convertOrdersHistory(answ.Result)
-	s.attachLeverage(ctx, res, opts...)
+	if !s.brief {
+		s.attachLeverage(ctx, res, opts...)
+	}
 	return res, nil
 }
 

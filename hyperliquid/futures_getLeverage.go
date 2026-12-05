@@ -39,7 +39,7 @@ func (s *futures_getLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 		return res, fmt.Errorf("hyperliquid futures getLeverage: symbol is required")
 	}
 
-	_, coin, err := resolvePerpAsset(ctx, s.callAPI, strings.TrimSpace(*s.symbol), opts...)
+	coin, err := resolvePerpCoin(ctx, s.callAPI, strings.TrimSpace(*s.symbol), opts...)
 	if err != nil {
 		return res, err
 	}
