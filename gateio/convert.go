@@ -303,6 +303,9 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			CreateTime: int64(item.Create_time),
 			UpdateTime: int64(item.Update_time),
 			ReduceOnly: closing,
+
+			TakeProfitPrice: utils.PriceOrEmpty(item.TpTrigger),
+			StopLossPrice:   utils.PriceOrEmpty(item.SlTrigger),
 		})
 	}
 	return res
@@ -379,7 +382,7 @@ func (c *futures_converts) convertPositionsHistory(in []futures_PositionsHistory
 			Fee:                 item.Pnl_fee,
 			Funding:             item.Pnl_fund,
 			// MarginMode:          mMode,
-			Leverage:   item.Leverage,
+			Leverage:   gateioLeverage(item.Lever, item.Leverage),
 			CreateTime: item.First_open_time * 1000,
 			UpdateTime: item.Time * 1000,
 		})
@@ -404,6 +407,16 @@ func gateioOrderSides(size int64, reduceOnly bool, autoSize string) (side, posit
 		positionSide = "SHORT"
 	}
 	return side, positionSide, reduceOnly
+}
+
+// gateioLeverage: Gate reports "0" as the leverage of a cross position.
+func gateioLeverage(values ...string) string {
+	for _, v := range values {
+		if utils.StringToFloat(v) != 0 {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // gateioPositionMargin: margin is the isolated position margin; cross positions report initial_margin instead.

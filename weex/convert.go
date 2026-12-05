@@ -229,7 +229,12 @@ func weexPositionMargin(item futures_Position) string {
 	if item.MarginType == string(entity.MarginModeTypeIsolated) && utils.StringToFloat(item.IsolatedMargin) > 0 {
 		return item.IsolatedMargin
 	}
-	return item.MarginSize
+	// marginSize is "100" for every cross position, so cross margin is the opening value over leverage
+	leverage := weexDecimal(item.Leverage)
+	if leverage.Sign() <= 0 {
+		return ""
+	}
+	return weexDecimalString(new(big.Rat).Quo(weexDecimal(item.OpenValue), leverage))
 }
 
 func calcWeexPositionEntryPrice(item futures_Position) string {

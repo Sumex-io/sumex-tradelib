@@ -134,6 +134,8 @@ type futures_orderList struct {
 	Fill_price   string  `json:"fill_price"`
 	Create_time  float64 `json:"create_time"`
 	Update_time  float64 `json:"update_time"`
+	TpTrigger    string  `json:"tpsl_tp_trigger_price"`
+	SlTrigger    string  `json:"tpsl_sl_trigger_price"`
 }
 
 // ---------------- price_orders (trigger/auto orders) ----------------
@@ -146,6 +148,7 @@ type gateio_priceOrderList struct {
 	Status      string  `json:"status"`
 	Create_time float64 `json:"create_time"`
 	Update_time float64 `json:"update_time"`
+	OrderType   string  `json:"order_type"`
 
 	Initial gateio_priceOrderInitialList `json:"initial"`
 	Trigger gateio_priceOrderTriggerList `json:"trigger"`
@@ -156,7 +159,7 @@ type gateio_priceOrderInitialList struct {
 	Size       int64  `json:"size"` // иногда обязано быть 0 при auto_size=close_long/close_short
 	Price      string `json:"price"`
 	Tif        string `json:"tif"`
-	ReduceOnly bool   `json:"reduce_only"`
+	ReduceOnly bool   `json:"is_reduce_only"`
 	Text       string `json:"text,omitempty"`
 
 	// Ключевое для hedge/dual mode закрытия:
@@ -185,14 +188,13 @@ func convertGateioPriceOrdersToStd(in []gateio_priceOrderList) (out []entity.Fut
 		side := ""
 		positionSide := ""
 
+		orderType := strings.ToLower(strings.TrimSpace(po.OrderType))
 		auto := strings.ToLower(strings.TrimSpace(po.Initial.AutoSize))
-		switch auto {
-		case "close_long":
-			// закрываем LONG -> SELL
+		switch {
+		case strings.Contains(orderType, "close-long"), auto == "close_long":
 			side = "SELL"
 			positionSide = "LONG"
-		case "close_short":
-			// закрываем SHORT -> BUY
+		case strings.Contains(orderType, "close-short"), auto == "close_short":
 			side = "BUY"
 			positionSide = "SHORT"
 		default:
@@ -266,8 +268,9 @@ func convertGateioPriceOrdersToStd(in []gateio_priceOrderList) (out []entity.Fut
 			UpdateTime: utMs,
 
 			// для унификации:
-			TpOrder: isTP,
-			SlOrder: isSL,
+			TpOrder:    isTP,
+			SlOrder:    isSL,
+			ReduceOnly: po.Initial.ReduceOnly || isTP || isSL,
 		})
 	}
 

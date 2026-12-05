@@ -283,6 +283,7 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			positionSide = strings.ToUpper(item.PosSide)
 		}
 
+		tp, sl := attachedTpSl(item.AttachAlgoOrds)
 		res = append(res, entity.Futures_OrdersList{
 			Symbol:        item.InstId,
 			OrderID:       item.OrdId,
@@ -302,9 +303,24 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			// IsTpLimit:     b,
 			CreateTime: utils.StringToInt64(item.CTime),
 			UpdateTime: utils.StringToInt64(item.UTime),
+
+			TakeProfitPrice: tp,
+			StopLossPrice:   sl,
 		})
 	}
 	return res
+}
+
+func attachedTpSl(algos []futures_orderList_attachAlgoOrds) (tp, sl string) {
+	for _, a := range algos {
+		if tp == "" {
+			tp = utils.PriceOrEmpty(a.TpTriggerPx)
+		}
+		if sl == "" {
+			sl = utils.PriceOrEmpty(a.SlTriggerPx)
+		}
+	}
+	return tp, sl
 }
 
 // netPositionSide: in one-way mode a closing order sits on the side opposite to its own.
@@ -319,10 +335,12 @@ func netPositionSide(side string, isClosing bool) string {
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {
 	for _, item := range answ {
 		positionSide := "LONG"
+		size := item.Pos
 		if item.PosSide == "net" {
 			if utils.StringToFloat(item.Pos) < 0 {
 				positionSide = "SHORT"
 			}
+			size = strings.TrimPrefix(item.Pos, "-")
 		} else {
 			positionSide = strings.ToUpper(item.PosSide)
 		}
@@ -341,7 +359,7 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 		res = append(res, entity.Futures_Positions{
 			Symbol:            item.InstID,
 			PositionSide:      positionSide,
-			PositionSize:      item.Pos,
+			PositionSize:      size,
 			Leverage:          item.Lever,
 			PositionID:        item.PosID,
 			EntryPrice:        item.AvgPx,
@@ -426,56 +444,42 @@ func convertPlaceOrder(in []placeOrder_Response) (out []entity.PlaceOrder) {
 }
 
 func (c *futures_converts) convertAlgoOrderList(in []futures_algoOrder) (out []entity.Futures_OrdersList) {
-	if len(in) == 0 {
-		return out
-	}
-
 	for _, it := range in {
-		// В algo-ордерах нет обычного ordId; там algoId.
-		// Приводим в единый формат: OrderID = algoId, ClientOrderID = algoClOrdId
-		price := ""
-		// Для conditional TP/SL мы хотим показывать trigger price.
-		if it.TpTriggerPx != "" && it.TpTriggerPx != "0" && it.TpTriggerPx != "0.0" {
-			price = it.TpTriggerPx
-		} else if it.SlTriggerPx != "" && it.SlTriggerPx != "0" && it.SlTriggerPx != "0.0" {
-			price = it.SlTriggerPx
-		} else if it.TriggerPx != "" {
-			price = it.TriggerPx
-		}
-
-		// Type: оставляем CONDITIONAL, чтобы отличалось от обычного LIMIT/MARKET
-		// (если хочешь, можем писать TP/SL по наличию tpTriggerPx/slTriggerPx)
-		istp := false
-		issl := false
-
-		typ := "CONDITIONAL"
-		if it.TpTriggerPx != "" && it.TpTriggerPx != "0" && it.TpTriggerPx != "0.0" {
-			typ = "TP"
-			istp = true
-		} else if it.SlTriggerPx != "" && it.SlTriggerPx != "0" && it.SlTriggerPx != "0.0" {
-			typ = "SL"
-			issl = true
-		}
-
-		out = append(out, entity.Futures_OrdersList{
+		row := entity.Futures_OrdersList{
 			Symbol:        it.InstId,
 			OrderID:       it.AlgoId,
 			ClientOrderID: it.AlgoClOrdId,
 			PositionSide:  strings.ToUpper(it.PosSide),
 			Side:          strings.ToUpper(it.Side),
 			PositionSize:  it.Sz,
-			ExecutedSize:  "0", // pending algo обычно без fillSz (либо он не нужен)
-			Price:         price,
-			Type:          typ,
+			ExecutedSize:  "0",
 			Status:        strings.ToUpper(it.State),
 			CreateTime:    strToInt64Safe(it.CTime),
 			UpdateTime:    strToInt64Safe(it.UTime),
-			TpOrder:       istp,
-			SlOrder:       issl,
-		})
+		}
+		hasTp, hasSl := isSetTriggerPx(it.TpTriggerPx), isSetTriggerPx(it.SlTriggerPx)
+
+		if hasTp {
+			tp := row
+			tp.Price, tp.Type, tp.TpOrder = it.TpTriggerPx, "TP", true
+			out = append(out, tp)
+		}
+		if hasSl {
+			sl := row
+			sl.Price, sl.Type, sl.SlOrder = it.SlTriggerPx, "SL", true
+			out = append(out, sl)
+		}
+		if !hasTp && !hasSl {
+			row.Price, row.Type = it.TriggerPx, "CONDITIONAL"
+			out = append(out, row)
+		}
 	}
 
 	return out
+}
+
+func isSetTriggerPx(px string) bool {
+	return px != "" && px != "0" && px != "0.0"
 }
 
 // локальный помощник (как минимум чтобы не падать)

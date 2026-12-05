@@ -22,6 +22,13 @@ func StringToFloat(num string) float64 {
 	return newNum
 }
 
+func PriceOrEmpty(price string) string {
+	if StringToFloat(price) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(price)
+}
+
 func StringToInt64(num string) int64 {
 	newNum, _ := strconv.ParseInt(num, 10, 64)
 	return newNum

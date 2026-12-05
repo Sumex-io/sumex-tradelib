@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -199,6 +201,10 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 	clientOrderID = resolveClientOrderID(s.brokerID, clientOrderID)
 
+	if !reduceOnly {
+		s.cancelOrphanReduceOnlyOrders(ctx, symbol, opts...)
+	}
+
 	raw, err := submitOrder(ctx, s.callAPI, s.resolveWallet, s.sign, resolvedOrder{
 		MarketSymbol:       symbol,
 		TypeCode:           typeCode,
@@ -224,7 +230,52 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, err
 	}
 
+	if typeCode == orderTypeMarket {
+		if err := s.confirmMarketFill(ctx, raw, opts...); err != nil {
+			return nil, err
+		}
+	}
+
 	return s.convert.convertPlaceOrder(raw), nil
+}
+
+const orphanCleanupBudget = 3 * time.Second
+
+// Katana keeps the sibling TP/SL after one closes the position; best-effort, never blocks the order.
+func (s *futures_placeOrder) cancelOrphanReduceOnlyOrders(parent context.Context, symbol string, opts ...utils.RequestOption) {
+	ctx, cancelCleanup := context.WithTimeout(parent, orphanCleanupBudget)
+	defer cancelCleanup()
+	wallet, err := s.resolveWallet(ctx, opts...)
+	if err != nil {
+		log.Printf("katana: orphan reduce-only cleanup skipped for %s: %v", symbol, err)
+		return
+	}
+
+	positions, err := fetchPositions(ctx, s.callAPI, wallet, symbol, opts...)
+	if err != nil {
+		log.Printf("katana: orphan reduce-only cleanup skipped for wallet=%s market=%s: positions: %v", wallet, symbol, err)
+		return
+	}
+	for _, p := range positions {
+		if p.Market == symbol && !isZeroDecimal(p.Quantity) {
+			return
+		}
+	}
+
+	orders, err := fetchOpenOrders(ctx, s.callAPI, wallet, symbol, opts...)
+	if err != nil {
+		log.Printf("katana: orphan reduce-only cleanup skipped for wallet=%s market=%s: open orders: %v", wallet, symbol, err)
+		return
+	}
+	for _, o := range orders {
+		if o.Market != symbol || !o.ReduceOnly || o.OrderId == "" {
+			continue
+		}
+		cancel := &futures_cancelOrder{callAPI: s.callAPI, convert: s.convert, resolveWallet: s.resolveWallet, sign: s.sign}
+		if _, err := cancel.OrderID(o.OrderId).Do(ctx, opts...); err != nil {
+			log.Printf("katana: failed to cancel orphan reduce-only order %s on %s: %v", o.OrderId, symbol, err)
+		}
+	}
 }
 
 // ===============ORDER ENUMS=================

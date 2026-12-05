@@ -2,7 +2,6 @@ package hyperliquid
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -60,37 +59,23 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 		return nil, fmt.Errorf("hyperliquid futures positionsHistory: main user address is empty")
 	}
 
-	r := &utils.Request{
-		Method:   http.MethodPost,
-		Endpoint: "/info",
-		SecType:  utils.SecTypeNone,
-	}
-
 	payload := map[string]interface{}{
 		"user": s.user,
 	}
 
-	if s.startTime != nil || s.endTime != nil {
-		payload["type"] = "userFillsByTime"
-		if s.startTime != nil {
-			payload["startTime"] = *s.startTime
-		}
-		if s.endTime != nil {
-			payload["endTime"] = *s.endTime
-		}
-	} else {
-		payload["type"] = "userFills"
-	}
-
-	b, _ := json.Marshal(payload)
-	r.BodyString = string(b)
-
-	data, _, err := s.callAPI(ctx, r, opts...)
-	if err != nil {
-		return nil, err
-	}
 	var answ []hlUserFill
-	if err := json.Unmarshal(data, &answ); err != nil {
+	switch {
+	case s.startTime != nil:
+		answ, err = requestHLUserFillsByTime(ctx, s.callAPI, payload, *s.startTime, s.endTime, opts...)
+	case s.endTime != nil:
+		payload["type"] = "userFillsByTime"
+		payload["endTime"] = *s.endTime
+		answ, err = requestHLFills(ctx, s.callAPI, payload, opts...)
+	default:
+		payload["type"] = "userFills"
+		answ, err = requestHLFills(ctx, s.callAPI, payload, opts...)
+	}
+	if err != nil {
 		return nil, err
 	}
 

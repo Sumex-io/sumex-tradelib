@@ -52,19 +52,55 @@ func TestPlaceOrderEntirePositionClosesWholePosition(t *testing.T) {
 			if init["size"] != float64(0) || init["auto_size"] != tc.wantAuto || init["close"] != tc.wantCl || init["reduce_only"] != true {
 				t.Fatalf("initial %v", init)
 			}
+			wantType := "close-long-position"
+			if tc.posSide == entity.PositionSideTypeShort {
+				wantType = "close-short-position"
+			}
+			if (*body)["order_type"] != wantType {
+				t.Fatalf("order_type = %v, want %s", (*body)["order_type"], wantType)
+			}
 		})
 	}
 }
 
-func TestPlaceOrderTpWithoutEntirePositionKeepsSize(t *testing.T) {
-	s, body, _ := capturePlaceOrder(t, `{"id":5}`)
-	s.Symbol("BTC_USDT").Side(entity.SideTypeSell).Size("3").Price("75000").PositionSide(entity.PositionSideTypeLong).TpOrder(true)
-	if _, err := s.Do(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	init := (*body)["initial"].(map[string]any)
-	if init["size"] != float64(-3) || init["close"] != nil {
-		t.Fatalf("initial %v", init)
+func TestPlaceOrderSizedTpslIsPositionPlanOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hedge    bool
+		side     entity.SideType
+		posSide  entity.PositionSideType
+		tp       bool
+		wantSize float64
+		wantType any
+	}{
+		{"F18 hedge long tp", true, entity.SideTypeSell, entity.PositionSideTypeLong, true, -22, "plan-close-long-position"},
+		{"F18 hedge long sl", true, entity.SideTypeSell, entity.PositionSideTypeLong, false, -22, "plan-close-long-position"},
+		{"hedge short sl", true, entity.SideTypeBuy, entity.PositionSideTypeShort, false, 22, "plan-close-short-position"},
+		{"one-way sell", false, entity.SideTypeSell, "", true, -22, "plan-close-long-position"},
+		{"one-way buy", false, entity.SideTypeBuy, "", true, 22, "plan-close-short-position"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, body, _ := capturePlaceOrder(t, `{"id":2128497157525733376}`)
+			s.Symbol("DOGE_USDT").Side(tc.side).Size("22").Price("0.05603").HedgeMode(tc.hedge)
+			if tc.posSide != "" {
+				s.PositionSide(tc.posSide)
+			}
+			if tc.tp {
+				s.TpOrder(true)
+			} else {
+				s.SlOrder(true)
+			}
+			if _, err := s.Do(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			init := (*body)["initial"].(map[string]any)
+			if init["size"] != tc.wantSize || init["close"] != nil || init["auto_size"] != nil {
+				t.Fatalf("initial %v", init)
+			}
+			if (*body)["order_type"] != tc.wantType {
+				t.Fatalf("order_type = %v, want %v", (*body)["order_type"], tc.wantType)
+			}
+		})
 	}
 }
 

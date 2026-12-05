@@ -38,9 +38,30 @@ func (s *futures_getPositions) Do(ctx context.Context, opts ...utils.RequestOpti
 		return res, err
 	}
 
-	nonce, _, err := newNonce()
+	marketFilter := ""
+	if s.symbol != nil {
+		marketFilter = strings.TrimSpace(*s.symbol)
+	}
+
+	answ, err := fetchPositions(ctx, s.callAPI, wallet, marketFilter, opts...)
 	if err != nil {
 		return res, err
+	}
+
+	overrides := resolveIMFOverridesBestEffort(ctx, s.callAPI, wallet, marketFilter, opts...)
+
+	return s.convert.convertPositions(answ, mkts, overrides), nil
+}
+
+func fetchPositions(
+	ctx context.Context,
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
+	wallet, market string,
+	opts ...utils.RequestOption,
+) ([]katanaPosition, error) {
+	nonce, _, err := newNonce()
+	if err != nil {
+		return nil, err
 	}
 
 	r := &utils.Request{
@@ -52,24 +73,18 @@ func (s *futures_getPositions) Do(ctx context.Context, opts ...utils.RequestOpti
 		"nonce":  nonce,
 		"wallet": wallet,
 	})
-
-	marketFilter := ""
-	if s.symbol != nil && strings.TrimSpace(*s.symbol) != "" {
-		marketFilter = strings.TrimSpace(*s.symbol)
-		r.SetParam("market", marketFilter)
+	if market != "" {
+		r.SetParam("market", market)
 	}
 
-	data, _, err := s.callAPI(ctx, r, opts...)
+	data, _, err := callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ []katanaPosition
 	if err := json.Unmarshal(data, &answ); err != nil {
-		return res, err
+		return nil, err
 	}
-
-	overrides := resolveIMFOverridesBestEffort(ctx, s.callAPI, wallet, marketFilter, opts...)
-
-	return s.convert.convertPositions(answ, mkts, overrides), nil
+	return answ, nil
 }

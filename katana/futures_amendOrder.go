@@ -209,7 +209,7 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		if err != nil {
 			return resolvedOrder{}, err
 		}
-		clientOrderID = generated
+		clientOrderID = amendClientOrderID(s.brokerID, original.ClientOrderId, generated)
 	}
 	clientOrderID = resolveClientOrderID(s.brokerID, clientOrderID)
 
@@ -233,6 +233,40 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		SelfTradePreventionOnWire: selfTradePreventionOnWire,
 		ClientOrderID:             clientOrderID,
 	}, nil
+}
+
+const amendSuffixLen = 8
+
+// amendClientOrderID keeps the caller part of the id and swaps a unique tail: Katana rejects a reused id
+func amendClientOrderID(brokerID, original, nonce string) string {
+	suffix := strings.ReplaceAll(nonce, "-", "")
+	if len(suffix) > amendSuffixLen {
+		suffix = suffix[:amendSuffixLen]
+	}
+	base := strings.TrimPrefix(strings.TrimSpace(original), strings.TrimSpace(brokerID))
+	if base == "" {
+		return nonce
+	}
+	if i := len(base) - amendSuffixLen - 1; i >= 0 && base[i] == '-' && isLowerHex(base[i+1:]) {
+		base = base[:i]
+	}
+	room := maxClientOrderIDBytes - len(strings.TrimSpace(brokerID)) - amendSuffixLen - 1
+	if room <= 0 {
+		return nonce
+	}
+	if len(base) > room {
+		base = base[:room]
+	}
+	return base + "-" + suffix
+}
+
+func isLowerHex(s string) bool {
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // An amend supplies a new size/price but never a new base type, so the replacement is always LIMIT

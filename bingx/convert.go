@@ -237,7 +237,7 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 		return out
 	}
 
-	for _, item := range in.Orders {
+	for i, item := range in.Orders {
 		// positionSide := "LONG"
 		// // if item.PosSide == "net" {
 		// // 	if strings.ToUpper(item.Side) == "SELL" {
@@ -275,9 +275,28 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 			UpdateTime:    item.UpdateTime,
 			TpOrder:       istp,
 			SlOrder:       isls,
+			ReduceOnly:    item.ReduceOnly || in.closesWholePosition(i),
+
+			TakeProfitPrice: item.TakeProfit.price(),
+			StopLossPrice:   item.StopLoss.price(),
 		})
 	}
 	return out
+}
+
+// coverWholePosition reports a closePosition TP/SL with the live position size: BingX keeps origQty from placement.
+func (c *futures_converts) coverWholePosition(rows []entity.Futures_OrdersList, in futures_orderList, positions []entity.Futures_Positions) {
+	for i := range rows {
+		if i >= len(in.Orders) || !in.closesWholePosition(i) {
+			continue
+		}
+		for _, p := range positions {
+			if p.Symbol == rows[i].Symbol && p.PositionSide == rows[i].PositionSide && p.PositionSize != "" {
+				rows[i].PositionSize = strings.TrimPrefix(p.PositionSize, "-")
+				break
+			}
+		}
+	}
 }
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {

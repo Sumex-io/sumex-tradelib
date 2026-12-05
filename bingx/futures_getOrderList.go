@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -61,6 +62,12 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 		return res, err
 	}
 	res = s.convert.convertOrderList(answ.Result)
+	if answ.Result.hasWholePosition() {
+		positions, perr := (&futures_getPositions{callAPI: s.callAPI, symbol: s.symbol}).Do(ctx, opts...)
+		if perr == nil {
+			s.convert.coverWholePosition(res, answ.Result, positions)
+		}
+	}
 	return res, nil
 }
 
@@ -82,5 +89,39 @@ type futures_orderList struct {
 		StopPrice     string `json:"stopPrice"`
 		Time          int64  `json:"time"`
 		UpdateTime    int64  `json:"updateTime"`
+
+		TakeProfit    attachedTrigger `json:"takeProfit"`
+		StopLoss      attachedTrigger `json:"stopLoss"`
+		ClosePosition json.RawMessage `json:"closePosition"`
+		ReduceOnly    bool            `json:"reduceOnly"`
 	} `json:"orders"`
+}
+
+func (l futures_orderList) closesWholePosition(i int) bool {
+	return strings.Trim(string(l.Orders[i].ClosePosition), `"`) == "true"
+}
+
+func (l futures_orderList) hasWholePosition() bool {
+	for i := range l.Orders {
+		if l.closesWholePosition(i) {
+			return true
+		}
+	}
+	return false
+}
+
+type attachedTrigger struct {
+	StopPrice json.RawMessage `json:"stopPrice"`
+}
+
+func (t *attachedTrigger) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	type plain attachedTrigger
+	return json.Unmarshal(data, (*plain)(t))
+}
+
+func (t attachedTrigger) price() string {
+	return utils.PriceOrEmpty(strings.Trim(string(t.StopPrice), `"`))
 }

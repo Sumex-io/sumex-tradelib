@@ -53,48 +53,77 @@ func (s *futures_positionsHistory) OrderID(orderID string) *futures_positionsHis
 }
 
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/api/v5/account/positions-history",
-		SecType:  utils.SecTypeSigned,
+	limit := int64(ordersHistoryMaxLimit)
+	if s.limit != nil && *s.limit > 0 && *s.limit < limit {
+		limit = *s.limit
 	}
+	// before/after are exclusive bounds on uTime; the window is inclusive
+	after := int64(0)
+	if s.endTime != nil && *s.endTime > 0 {
+		after = *s.endTime + 1
+	}
+	seen := map[string]bool{}
+	var out []futures_PositionsHistory_Response
+	for page := 0; ; page++ {
+		if page == historyMaxPages {
+			utils.MarkTruncated(ctx)
+			break
+		}
+		rows, err := s.fetchPage(ctx, after, limit, opts...)
+		if err != nil {
+			return res, err
+		}
+		fresh := 0
+		for _, p := range rows {
+			if key := p.PosId + "\x00" + p.UTime; !seen[key] {
+				seen[key] = true
+				fresh++
+				if !isInverseInstId(p.InstId) {
+					out = append(out, p)
+				}
+			}
+		}
+		if int64(len(rows)) < limit || int64(len(out)) >= limit {
+			break
+		}
+		if fresh == 0 {
+			utils.MarkTruncated(ctx)
+			break
+		}
+		// the oldest millisecond is read again, so rows sharing it across pages are not lost
+		after = utils.StringToInt64(rows[len(rows)-1].UTime) + 1
+	}
+	if int64(len(out)) > limit {
+		out = out[:limit]
+	}
+	return s.convert.convertPositionsHistory(out), nil
+}
 
-	// m := utils.Params{"instType": "SWAP", "type": "3"}
-	m := utils.Params{"instType": "SWAP"}
+func (s *futures_positionsHistory) fetchPage(ctx context.Context, after, limit int64, opts ...utils.RequestOption) ([]futures_PositionsHistory_Response, error) {
+	m := utils.Params{"instType": "SWAP", "limit": limit}
 	if s.symbol != nil {
 		m["instId"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if s.startTime != nil && *s.startTime > 0 {
+		m["before"] = *s.startTime - 1
 	}
-	// if s.page != nil && *s.page > 0 {
-	// 	m["pageIndex"] = *s.page
-	// }
-	if s.startTime != nil {
-		// m["after"] = *s.startTime
-		m["before"] = *s.startTime
+	if after > 0 {
+		m["after"] = after
 	}
-	if s.endTime != nil {
-		// m["before"] = *s.endTime
-		m["after"] = *s.endTime
-	}
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/api/v5/account/positions-history", SecType: utils.SecTypeSigned}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-
 	var answ struct {
 		Result []futures_PositionsHistory_Response `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	return s.convert.convertPositionsHistory(dropInverse(answ.Result, func(p futures_PositionsHistory_Response) string { return p.InstId })), nil
+	return answ.Result, nil
 }
 
 type futures_PositionsHistory_Response struct {

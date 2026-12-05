@@ -293,6 +293,21 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 			"initial": j_i,
 			"trigger": j_t,
 		}
+		// Without order_type Gate keeps the close as a plain trigger order that outlives the position.
+		{
+			closesLong := s.side == nil || *s.side == entity.SideTypeSell
+			if s.positionSide != nil {
+				closesLong = *s.positionSide == entity.PositionSideTypeLong
+			}
+			orderType := "close-short-position"
+			if closesLong {
+				orderType = "close-long-position"
+			}
+			if hasSize {
+				orderType = "plan-" + orderType
+			}
+			body["order_type"] = []byte(orderType)
+		}
 
 		// IMPORTANT: send nested json as struct (not map->string)
 		r.SetFormParamsStruct(body)

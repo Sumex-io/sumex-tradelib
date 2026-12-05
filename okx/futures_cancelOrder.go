@@ -18,6 +18,18 @@ type futures_cancelOrder struct {
 	orderID *string
 
 	isTpSl *bool
+	isTp   *bool
+	isSl   *bool
+}
+
+func (s *futures_cancelOrder) IsTp(v bool) *futures_cancelOrder {
+	s.isTp = &v
+	return s
+}
+
+func (s *futures_cancelOrder) IsSl(v bool) *futures_cancelOrder {
+	s.isSl = &v
+	return s
 }
 
 func (s *futures_cancelOrder) IsTpSl(v bool) *futures_cancelOrder {
@@ -58,6 +70,15 @@ func (s *futures_cancelOrder) Do(ctx context.Context, opts ...utils.RequestOptio
 
 		r.SetFormParams(m)
 	} else {
+		if s.symbol != nil && s.orderID != nil && (amendIsTrue(s.isTp) != amendIsTrue(s.isSl)) {
+			kept, err := s.dropLegOfPairedAlgo(ctx, *s.symbol, *s.orderID, amendIsTrue(s.isTp), opts...)
+			if err != nil || kept {
+				if err != nil {
+					return res, err
+				}
+				return s.convert.convertPlaceOrder([]placeOrder_Response{{OrdId: *s.orderID, SCode: "0"}}), nil
+			}
+		}
 		r.Endpoint = "/api/v5/trade/cancel-algos"
 		m := utils.Params{}
 		type cancelAlgoReq struct {

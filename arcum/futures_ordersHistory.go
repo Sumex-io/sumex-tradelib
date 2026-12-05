@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -42,9 +43,10 @@ func (s *futures_ordersHistory) Limit(limit int64) *futures_ordersHistory {
 	return s
 }
 
-// Do maps GET /v1/orders?status=COMPLETED — Orderly's filled, cancelled and rejected orders — newest
-// first. A TP/SL that fired shows here as the regular order it became; one cancelled before
-// triggering never became an order and does not.
+// Do merges GET /v1/orders?status=COMPLETED — filled, cancelled and rejected regular orders — with
+// GET /v1/algo-orders?status=COMPLETED, newest first, one page in all. The order an algo order
+// places (a bracket entry, a fired TP/SL) is not in the first list, so it is reported from the
+// algo order under the id the open-orders list gave it (see toAlgoHistory).
 func (s *futures_ordersHistory) Do(ctx context.Context) (res []entity.Futures_OrdersHistory, err error) {
 	q := historyQuery(s.symbol, s.startTime, s.endTime, s.limit)
 	q.Set("status", "COMPLETED")
@@ -58,9 +60,29 @@ func (s *futures_ordersHistory) Do(ctx context.Context) (res []entity.Futures_Or
 	if err := json.Unmarshal(data, &answ); err != nil {
 		return res, err
 	}
-	res = make([]entity.Futures_OrdersHistory, 0, len(answ.Rows))
+
+	aq := historyQuery(s.symbol, s.startTime, s.endTime, s.limit)
+	aq.Set("status", "COMPLETED")
+	data, err = s.callAPI(ctx, &request{method: http.MethodGet, path: "/v1/algo-orders", query: aq, signed: true})
+	if err != nil {
+		return res, err
+	}
+	var algos algoOrdersResponse
+	if err := json.Unmarshal(data, &algos); err != nil {
+		return res, err
+	}
+
+	res = make([]entity.Futures_OrdersHistory, 0, len(answ.Rows)+len(algos.Rows))
 	for _, o := range answ.Rows {
 		res = append(res, toOrderHistory(o))
+	}
+	seen := map[string]bool{}
+	for _, a := range algos.Rows {
+		res = append(res, toAlgoHistory(a, seen)...)
+	}
+	sort.SliceStable(res, func(i, j int) bool { return res[i].CreateTime > res[j].CreateTime })
+	if limit := int(clampLimit(s.limit)); len(res) > limit {
+		res = res[:limit]
 	}
 	return res, nil
 }
