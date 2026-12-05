@@ -2,7 +2,6 @@ package gateio
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -73,9 +72,7 @@ func (s *futures_setMarginMode) Do(ctx context.Context, opts ...utils.RequestOpt
 		return res, err
 	}
 
-	var answ []futures_margin
-
-	err = json.Unmarshal(data, &answ)
+	answ, err := decodeMargins(data)
 	if err != nil {
 		return res, err
 	}

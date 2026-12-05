@@ -1,6 +1,7 @@
 package gateio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -45,9 +46,7 @@ func (s *futures_getMarginMode) Do(ctx context.Context, opts ...utils.RequestOpt
 	if err != nil {
 		return res, err
 	}
-	var answ []futures_margin
-
-	err = json.Unmarshal(data, &answ)
+	answ, err := decodeMargins(data)
 	if err != nil {
 		return res, err
 	}
@@ -67,6 +66,18 @@ func (s *futures_getMarginMode) Do(ctx context.Context, opts ...utils.RequestOpt
 	}
 
 	return res, nil
+}
+
+// A one-way account answers with one position object, a hedge account with one per side.
+func decodeMargins(data []byte) ([]futures_margin, error) {
+	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '{' {
+		var one futures_margin
+		err := json.Unmarshal(trimmed, &one)
+		return []futures_margin{one}, err
+	}
+	var many []futures_margin
+	err := json.Unmarshal(data, &many)
+	return many, err
 }
 
 type futures_margin struct {
