@@ -2,6 +2,7 @@ package gateio
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -286,6 +287,10 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 		if item.Size < 0 {
 			item.Size = 0 - item.Size
 		}
+		left := item.Left
+		if left < 0 {
+			left = -left
+		}
 
 		res = append(res, entity.Futures_OrdersList{
 			Symbol:        item.Contract,
@@ -295,13 +300,14 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			Side:         side,
 			PositionSide: positionSide,
 			PositionSize: fmt.Sprintf("%d", item.Size),
-			// ExecutedSize: utils.Int64ToString(item.Left),
-			Price: item.Price,
+			ExecutedSize: fmt.Sprintf("%d", item.Size-left),
+			Price:        item.Price,
 			// Leverage:      item.Lever,
-			Type:       "LIMIT",
-			Status:     strings.ToUpper(item.Status),
-			CreateTime: int64(item.Create_time),
-			UpdateTime: int64(item.Update_time),
+			Type:   "LIMIT",
+			Status: strings.ToUpper(item.Status),
+			// Gate answers in seconds with a fraction.
+			CreateTime: int64(math.Round(item.Create_time * 1000)),
+			UpdateTime: int64(math.Round(item.Update_time * 1000)),
 			ReduceOnly: closing,
 
 			TakeProfitPrice: utils.PriceOrEmpty(item.TpTrigger),

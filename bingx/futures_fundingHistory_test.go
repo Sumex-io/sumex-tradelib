@@ -82,3 +82,19 @@ func TestFundingHistoryWalksSevenDayWindowsAndSplitsFullPages(t *testing.T) {
 		t.Fatalf("err=%v truncated=%v rows=%d", err, truncated(), len(out))
 	}
 }
+
+// startTime 0 is thousands of 7-day windows: the budget holds for the whole call and the cut is reported.
+func TestFundingHistoryRequestBudgetIsPerCall(t *testing.T) {
+	calls := 0
+	s := &futures_fundingHistory{callAPI: func(_ context.Context, r *utils.Request, _ ...utils.RequestOption) ([]byte, *http.Header, error) {
+		calls++
+		return []byte(bingxIncomeSample), nil, nil
+	}}
+	ctx, truncated := utils.WithTruncation(context.Background())
+	if _, err := s.StartTime(0).EndTime(1702720000000).Do(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls != bingxIncomeMaxRequests || !truncated() {
+		t.Fatalf("calls %d (budget %d), truncated %v", calls, bingxIncomeMaxRequests, truncated())
+	}
+}

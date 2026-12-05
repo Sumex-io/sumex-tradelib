@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
+	"github.com/Sumex-io/sumex-tradelib/utils"
 )
 
 // --- Test fixtures / helpers shared by the action tests below ---
@@ -730,9 +731,13 @@ func TestOrdersHistoryFallsBackPerOrderWhenWindowedFetchIsTruncated(t *testing.T
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := c.NewOrdersHistory().Do(context.Background())
+	ctx, truncated := utils.WithTruncation(context.Background())
+	got, err := c.NewOrdersHistory().Do(ctx)
 	if err != nil {
 		t.Fatalf("expected the per-order fallback to resolve ord-Z after windowed truncation, got error: %v", err)
+	}
+	if truncated() {
+		t.Fatal("the per-order fallback resolved every order, so the history is not truncated")
 	}
 	if len(got) != 1 {
 		t.Fatalf("got %d rows, want 1", len(got))
@@ -1701,9 +1706,13 @@ func TestFetchFillsPagedStopsAtPageBoundAndLogsWhenWindowNeverExhausts(t *testin
 
 	buf := captureLog(t)
 
-	got, err := fetchFillsPaged(context.Background(), c.callAPI, "0xWALLET", "ETH-USD", nil, nil)
+	ctx, truncated := utils.WithTruncation(context.Background())
+	got, err := fetchFillsPaged(ctx, c.callAPI, "0xWALLET", "ETH-USD", nil, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !truncated() {
+		t.Fatal("hitting the page bound must mark the history truncated")
 	}
 	if calls != maxFillsPagingPages {
 		t.Fatalf("GET /v1/fills called %d times, want exactly %d (the page bound)", calls, maxFillsPagingPages)

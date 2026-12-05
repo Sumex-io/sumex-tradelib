@@ -119,7 +119,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	// -----------------------------------------
 	// 2) История conditional algo (TP/SL)
 	// -----------------------------------------
-	algo, err := s.fetchAlgoHistory(ctx, opts...)
+	algo, err := s.fetchAlgoHistory(ctx, filled, opts...)
 	if err != nil {
 		return res, err
 	}
@@ -200,10 +200,9 @@ var (
 	algoHistoryCache = map[string]algoHistoryEntry{}
 )
 
-func (s *futures_ordersHistory) fetchAlgoHistory(ctx context.Context, opts ...utils.RequestOption) ([]futures_algoOrderHistory, error) {
+func (s *futures_ordersHistory) fetchAlgoHistory(ctx context.Context, filled []futures_ordersHistory_Response, opts ...utils.RequestOption) ([]futures_algoOrderHistory, error) {
 	m := utils.Params{
 		"instType": "SWAP",
-		"ordType":  "conditional",
 		"state":    "effective",
 		"limit":    ordersHistoryMaxLimit,
 	}
@@ -226,35 +225,56 @@ func (s *futures_ordersHistory) fetchAlgoHistory(ctx context.Context, opts ...ut
 		}
 		entry, ok := algoHistoryCache[key]
 		algoHistoryMu.Unlock()
-		if ok {
+		if ok && !algoFiredAfterRead(entry, filled) {
 			return entry.rows, nil
 		}
 	}
 
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/api/v5/trade/orders-algo-history",
-		SecType:  utils.SecTypeSigned,
-	}
-	r.SetParams(m)
+	// A TP/SL attached to an order becomes an oco algo once that order fills.
+	var rows []futures_algoOrderHistory
+	for _, ordType := range []string{"conditional", "oco"} {
+		m["ordType"] = ordType
+		r := &utils.Request{
+			Method:   http.MethodGet,
+			Endpoint: "/api/v5/trade/orders-algo-history",
+			SecType:  utils.SecTypeSigned,
+		}
+		r.SetParams(m)
 
-	data, _, err := s.callAPI(ctx, r, opts...)
-	if err != nil {
-		return nil, err
-	}
-	var answ struct {
-		Result []futures_algoOrderHistory `json:"data"`
-	}
-	if err := json.Unmarshal(data, &answ); err != nil {
-		return nil, err
+		data, _, err := s.callAPI(ctx, r, opts...)
+		if err != nil {
+			return nil, err
+		}
+		var answ struct {
+			Result []futures_algoOrderHistory `json:"data"`
+		}
+		if err := json.Unmarshal(data, &answ); err != nil {
+			return nil, err
+		}
+		rows = append(rows, answ.Result...)
 	}
 
 	if key != "" {
 		algoHistoryMu.Lock()
-		algoHistoryCache[key] = algoHistoryEntry{rows: answ.Result, cachedAt: time.Now()}
+		algoHistoryCache[key] = algoHistoryEntry{rows: rows, cachedAt: time.Now()}
 		algoHistoryMu.Unlock()
 	}
-	return answ.Result, nil
+	return rows, nil
+}
+
+// algoFiredAfterRead: a fill of an algo the cached read does not know, placed since that read could have seen it.
+func algoFiredAfterRead(entry algoHistoryEntry, filled []futures_ordersHistory_Response) bool {
+	known := make(map[string]bool, len(entry.rows))
+	for _, a := range entry.rows {
+		known[a.AlgoId] = true
+	}
+	since := entry.cachedAt.Add(-algoHistoryTTL).UnixMilli()
+	for _, o := range filled {
+		if o.AlgoId != "" && !known[o.AlgoId] && utils.StringToInt64(o.CTime) >= since {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *futures_ordersHistory) pageFrom(filled []futures_ordersHistory_Response, pageLimit int64) int64 {
@@ -318,13 +338,22 @@ func (s *futures_ordersHistory) fetchFilled(ctx context.Context, endpoint string
 				out = append(out, o)
 			}
 		}
-		if len(answ.Result) < ordersHistoryMaxLimit || int64(len(out)) >= limit || answ.Result[len(answ.Result)-1].OrdId == after {
+		if len(answ.Result) < ordersHistoryMaxLimit {
 			break
 		}
-		after = answ.Result[len(answ.Result)-1].OrdId
+		last := answ.Result[len(answ.Result)-1]
+		// The node's next page ends a millisecond before the oldest row, so a millisecond that may go on into the next page is read whole.
+		if (int64(len(out)) >= limit && last.CTime != out[limit-1].CTime) || last.OrdId == after {
+			break
+		}
+		after = last.OrdId
 	}
 	if int64(len(out)) > limit {
-		out = out[:limit]
+		cut := limit
+		for cut < int64(len(out)) && out[cut].CTime == out[limit-1].CTime {
+			cut++
+		}
+		out = out[:cut]
 	}
 	return out, nil
 }
@@ -470,35 +499,26 @@ func convertAlgoOrdersHistoryOKX(in []futures_algoOrderHistory) (out []entity.Fu
 			continue
 		}
 
+		// actualSide names the leg that fired ("tp"/"sl"), not the order side.
+		switch actual := strings.ToLower(it.ActualSide); {
+		case actual == "tp" && istp:
+			issl = false
+		case actual == "sl" && issl:
+			istp = false
+		}
+
 		posSide := it.PosSide
 		hedgeMode := false
 		if posSide == "net" || posSide == "" {
-			sideForDetect := it.ActualSide
-			if sideForDetect == "" {
-				sideForDetect = it.Side
-			}
-			if strings.ToUpper(sideForDetect) == "SELL" {
-				posSide = "SHORT"
-			} else {
-				posSide = "LONG"
-			}
+			posSide = netPositionSide(it.Side, true)
 		} else {
 			hedgeMode = true
 			posSide = strings.ToUpper(posSide)
 		}
 
-		side := it.ActualSide
-		if side == "" {
-			side = it.Side
-		}
-
-		price := ""
-		if istp {
-			price = it.TpTriggerPx
-		} else if issl {
+		price := it.TpTriggerPx
+		if !istp {
 			price = it.SlTriggerPx
-		} else {
-			price = it.TriggerPx
 		}
 
 		execSz := it.ActualSz
@@ -512,7 +532,7 @@ func convertAlgoOrdersHistoryOKX(in []futures_algoOrderHistory) (out []entity.Fu
 			OrderID:       it.AlgoId,
 			ClientOrderID: it.AlgoClOrdId,
 			PositionID:    it.AlgoId,
-			Side:          strings.ToUpper(side),
+			Side:          strings.ToUpper(it.Side),
 			PositionSide:  posSide,
 			PositionSize:  it.Sz,
 			ExecutedSize:  execSz,

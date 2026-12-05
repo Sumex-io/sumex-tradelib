@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 
@@ -122,7 +123,7 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 // all. It makes no network call — newNonce() is pure.
 //
 // Everything the amend request cannot express is carried from the original order: market, side,
-// quantity, reduceOnly, trigger fields, timeInForce and selfTradePrevention. Market and side are
+// open quantity, reduceOnly, trigger fields, timeInForce and selfTradePrevention. Market and side are
 // additionally cross-checked against the caller's values, so a stale UI row cannot cancel a resting
 // BUY and place a SELL in its place on what the user experienced as a price edit.
 func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, original katanaOrder) (resolvedOrder, error) {
@@ -131,7 +132,7 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 	}
 
 	// Side and NewSize are optional and a chart's drag-to-amend sends neither, so both default from
-	// the original. NewSize is deliberately not cross-checked — changing the size is the point of
+	// the original (the size to what is still open of it). NewSize is deliberately not cross-checked — changing the size is the point of
 	// supplying it.
 	originalSideCode, originalSideName, err := resolveOrderSide(original.Side)
 	if err != nil {
@@ -149,11 +150,7 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		sideCode, sideName = requestedCode, requestedName
 	}
 
-	quantitySource, quantityLabel := original.OriginalQuantity, "originalQuantity"
-	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
-		quantitySource, quantityLabel = *s.newSize, "newSize"
-	}
-	quantity, err := formatMoneyField(quantityLabel, quantitySource)
+	quantity, err := s.replacementQuantity(orderID, original)
 	if err != nil {
 		return resolvedOrder{}, err
 	}
@@ -233,6 +230,28 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		SelfTradePreventionOnWire: selfTradePreventionOnWire,
 		ClientOrderID:             clientOrderID,
 	}, nil
+}
+
+// replacementQuantity is newSize, or without one what is still open of the order: re-placing originalQuantity would buy its filled part again.
+func (s *futures_amendOrder) replacementQuantity(orderID string, original katanaOrder) (string, error) {
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		return formatMoneyField("newSize", *s.newSize)
+	}
+	total, err := parsePositiveDecimal(original.OriginalQuantity, "originalQuantity")
+	if err != nil {
+		return "", err
+	}
+	executed := new(big.Float)
+	if strings.TrimSpace(original.ExecutedQuantity) != "" {
+		if executed, err = parseBigFloat(original.ExecutedQuantity); err != nil {
+			return "", err
+		}
+	}
+	rest := new(big.Float).SetPrec(bigPrec).Sub(total, executed)
+	if rest.Sign() <= 0 {
+		return "", fmt.Errorf("katana: amendOrder: order %s has no open quantity left to keep, pass newSize", orderID)
+	}
+	return formatDecimal8(rest), nil
 }
 
 const amendSuffixLen = 8

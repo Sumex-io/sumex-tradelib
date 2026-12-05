@@ -86,7 +86,12 @@ func (s *futures_placeOrder) addLegToWholePositionAlgo(ctx context.Context, o *f
 	if answ.Result[0].SCode != "0" {
 		return nil, fmt.Errorf("okx: adding the leg to whole-position TP/SL %s failed: %s", o.AlgoId, answ.Result[0].SMsg)
 	}
-	return s.convert.convertPlaceOrder([]placeOrder_Response{{OrdId: o.AlgoId, ClOrdId: o.AlgoClOrdId, Tag: s.brokerID, SCode: "0"}}), nil
+	// The algo keeps its first leg's algoClOrdId (amend-algos cannot change it); the leg placed now answers with its own.
+	clOrdID := o.AlgoClOrdId
+	if s.clientOrderID != nil && *s.clientOrderID != "" {
+		clOrdID = *s.clientOrderID
+	}
+	return s.convert.convertPlaceOrder([]placeOrder_Response{{OrdId: o.AlgoId, ClOrdId: clOrdID, Tag: s.brokerID, SCode: "0"}}), nil
 }
 
 func (s *futures_cancelOrder) dropLegOfPairedAlgo(ctx context.Context, instID, algoID string, dropTP bool, opts ...utils.RequestOption) (kept bool, err error) {

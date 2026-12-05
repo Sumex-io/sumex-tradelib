@@ -221,7 +221,11 @@ func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, limit int64, 
 				out = append(out, o)
 			}
 		}
-		if s.brief || len(rows) < ordersHistoryMaxLimit || int64(len(out)) >= limit {
+		if len(rows) < ordersHistoryMaxLimit || int64(len(out)) >= limit {
+			break
+		}
+		if s.brief {
+			utils.MarkTruncated(ctx)
 			break
 		}
 		next := answ.Result.EndID

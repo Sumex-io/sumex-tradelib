@@ -252,9 +252,12 @@ func (s *futures_ordersHistory) appendPriceOrders(ctx context.Context, res []ent
 	if err != nil {
 		return res, err
 	}
+	// A page read after newer orders finished repeats the tail of the page above it.
+	seen := make(map[int64]bool, len(priceOrders))
 	inWindow := priceOrders[:0]
 	for _, po := range priceOrders {
-		if created := int64(po.Create_time); created >= from && created <= to {
+		if created := int64(po.Create_time); created >= from && created <= to && !seen[po.ID] {
+			seen[po.ID] = true
 			inWindow = append(inWindow, po)
 		}
 	}
@@ -305,8 +308,9 @@ func (s *futures_ordersHistory) newerOrdersAllRead(ctx context.Context, read []g
 
 const priceOrdersTTL = 10 * time.Second
 
+// priceOrdersEntry is one read from offset 0: a page is never mixed with an older page above it, which would skip rows.
 type priceOrdersEntry struct {
-	rows     []gateio_priceOrderHistory_Response
+	pages    [][]gateio_priceOrderHistory_Response
 	cachedAt time.Time
 }
 
@@ -317,9 +321,10 @@ var (
 
 func (s *futures_ordersHistory) finishedPriceOrdersPage(ctx context.Context, offset int, opts ...utils.RequestOption) ([]gateio_priceOrderHistory_Response, error) {
 	params := s.withContract(utils.Params{"status": "finished", "limit": gateioHistoryPageSize, "offset": offset})
+	page := offset / gateioHistoryPageSize
 	key := ""
 	if s.account != "" {
-		key = fmt.Sprint(s.account, "\x00", *s.settle, "\x00", params["contract"], "\x00", offset, "\x00", gateioHistoryPageSize)
+		key = fmt.Sprint(s.account, "\x00", *s.settle, "\x00", params["contract"], "\x00", gateioHistoryPageSize)
 		priceOrdersMu.Lock()
 		now := time.Now()
 		for k, e := range priceOrdersCache {
@@ -329,21 +334,26 @@ func (s *futures_ordersHistory) finishedPriceOrdersPage(ctx context.Context, off
 		}
 		entry, ok := priceOrdersCache[key]
 		priceOrdersMu.Unlock()
-		if ok {
-			return entry.rows, nil
+		if ok && page < len(entry.pages) {
+			return entry.pages[page], nil
 		}
 	}
 
-	var page []gateio_priceOrderHistory_Response
-	if err := s.get(ctx, "/api/v4/futures/{settle}/price_orders", params, &page, opts...); err != nil {
+	var rows []gateio_priceOrderHistory_Response
+	if err := s.get(ctx, "/api/v4/futures/{settle}/price_orders", params, &rows, opts...); err != nil {
 		return nil, err
 	}
 	if key != "" {
 		priceOrdersMu.Lock()
-		priceOrdersCache[key] = priceOrdersEntry{rows: page, cachedAt: time.Now()}
+		if entry, ok := priceOrdersCache[key]; ok && page == len(entry.pages) {
+			entry.pages = append(entry.pages, rows)
+			priceOrdersCache[key] = entry
+		} else if page == 0 {
+			priceOrdersCache[key] = priceOrdersEntry{pages: [][]gateio_priceOrderHistory_Response{rows}, cachedAt: time.Now()}
+		}
 		priceOrdersMu.Unlock()
 	}
-	return page, nil
+	return rows, nil
 }
 
 func (s *futures_ordersHistory) withContract(m utils.Params) utils.Params {

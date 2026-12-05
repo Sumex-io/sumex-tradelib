@@ -214,3 +214,79 @@ func TestModifyReportsTheNewOid(t *testing.T) {
 		})
 	}
 }
+
+// modify re-sends the whole order: a reduce-only order stays reduce-only unless the caller says otherwise.
+func TestAmendKeepsReduceOnly(t *testing.T) {
+	reduceOnlyOpen := strings.Replace(hlOpenOrders(), `"reduceOnly":false`, `"reduceOnly":true`, 1)
+	for _, tc := range []struct {
+		name, open string
+		reduce     *bool
+		want       bool
+	}{
+		{"open order is reduce-only", reduceOnlyOpen, nil, true},
+		{"open order is not", hlOpenOrders(), nil, false},
+		{"caller asks for it", hlOpenOrders(), ptr(true), true},
+		{"caller drops it", reduceOnlyOpen, ptr(false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var actions []map[string]any
+			s := &futures_amendOrder{callAPI: fakeAmendAPI(t, tc.open, &actions), user: "0xabc"}
+			if tc.reduce != nil {
+				s.Reduce(*tc.reduce)
+			}
+			if _, err := s.Symbol("BTC").Side(entity.SideTypeBuy).OrderID("100").NewPrice("61000").NewSize("0.002").Do(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(actions) != 1 || actions[0]["type"] != "modify" || actions[0]["order"].(map[string]any)["r"] != tc.want {
+				t.Fatalf("want a modify with r=%v, got %v", tc.want, actions)
+			}
+		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// A price-only edit of a partly filled order re-sends what is still open of it (sz), never the size placed (origSz).
+func TestAmendWithoutNewSizeKeepsTheOpenRest(t *testing.T) {
+	partly := strings.Replace(hlOpenOrders(), `"sz":"0.001"`, `"sz":"0.0004"`, 1)
+	partlyWithTp := strings.Replace(hlOpenOrders(hlChild(101, "Take Profit Market", "Price above 80000", "80000")), `"sz":"0.001"`, `"sz":"0.0004"`, 1)
+	for _, tc := range []struct {
+		name, open, newSize, wantType string
+	}{
+		{"native modify, empty", partly, "", "modify"},
+		{"native modify, blank", partly, "  ", "modify"},
+		{"tp/sl group re-placed", partlyWithTp, "", "order"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var actions []map[string]any
+			s := &futures_amendOrder{callAPI: fakeAmendAPI(t, tc.open, &actions), user: "0xabc"}
+			if _, err := s.Symbol("BTC").Side(entity.SideTypeBuy).OrderID("100").NewPrice("61000").NewSize(tc.newSize).Do(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			last := actions[len(actions)-1]
+			if last["type"] != tc.wantType {
+				t.Fatalf("want %s, got %v", tc.wantType, actions)
+			}
+			var size any
+			if tc.wantType == "modify" {
+				size = last["order"].(map[string]any)["s"]
+			} else {
+				size = last["orders"].([]any)[0].(map[string]any)["s"]
+			}
+			if size != "0.0004" {
+				t.Fatalf("size %v, want the open rest 0.0004", size)
+			}
+		})
+	}
+}
+
+func TestAmendWithoutNewSizeRefusesAnOrderThatIsNotOpen(t *testing.T) {
+	var actions []map[string]any
+	s := &futures_amendOrder{callAPI: fakeAmendAPI(t, `[]`, &actions), user: "0xabc"}
+	if _, err := s.Symbol("BTC").Side(entity.SideTypeBuy).OrderID("100").NewPrice("61000").NewSize("").Do(context.Background()); err == nil {
+		t.Fatal("want an error")
+	}
+	if len(actions) != 0 {
+		t.Fatalf("nothing may be sent, got %v", actions)
+	}
+}

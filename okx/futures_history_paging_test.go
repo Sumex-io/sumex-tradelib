@@ -69,7 +69,12 @@ func (f *fakeOrdersHistory) serve(_ context.Context, r *utils.Request, _ ...util
 		limit = 100
 	}
 	if r.Endpoint == "/api/v5/trade/orders-algo-history" {
-		algos := append([]futures_algoOrderHistory(nil), f.algos...)
+		var algos []futures_algoOrderHistory
+		for _, a := range f.algos {
+			if a.OrdType == r.Query.Get("ordType") {
+				algos = append(algos, a)
+			}
+		}
 		sort.Slice(algos, func(i, j int) bool { return millis(algos[i].CTime) > millis(algos[j].CTime) })
 		if len(algos) > limit {
 			algos = algos[:limit]
@@ -212,7 +217,12 @@ func TestOrdersHistoryReadsTheArchiveForTheOlderPart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotEndpoints := f.endpoints[:len(f.endpoints)-1]
+		var gotEndpoints []string
+		for _, e := range f.endpoints {
+			if e != "/api/v5/trade/orders-algo-history" {
+				gotEndpoints = append(gotEndpoints, e)
+			}
+		}
 		if len(gotEndpoints) != len(c.endpoints) {
 			t.Fatalf("%s: endpoints %v, want %v", c.name, gotEndpoints, c.endpoints)
 		}
@@ -237,7 +247,7 @@ func TestOrdersHistoryReadsTheArchiveForTheOlderPart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.endpoints[0] != "/api/v5/trade/orders-history-archive" || len(f.endpoints) != 2 || len(rows) != 2 {
+	if f.endpoints[0] != "/api/v5/trade/orders-history-archive" || len(f.endpoints) != 3 || len(rows) != 2 {
 		t.Fatalf("endpoints %v rows %+v", f.endpoints, rows)
 	}
 }
@@ -285,5 +295,25 @@ func TestOrdersHistoryKeepsOrdersCanceledAfterAPartialFill(t *testing.T) {
 			}
 		}
 		t.Logf("limit %d: %d requests, %d without unfilled cancels (+%d)", limit, got, withoutCancels, got-withoutCancels)
+	}
+}
+
+// Orders sharing the millisecond a node page ends on are all on that page: the next one ends a millisecond earlier.
+func TestOrdersHistoryKeepsAMillisecondOnOnePage(t *testing.T) {
+	dump := loadTestdata[futures_ordersHistory_Response](t, "orders-history-swap-2026-12-03.json")
+	for _, tc := range []struct{ limit, edge int }{{7, 6}, {7, 5}, {100, 99}, {100, 98}} {
+		orders := append([]futures_ordersHistory_Response(nil), dump...)
+		orders[tc.edge+1].CTime = orders[tc.edge].CTime
+		orders[tc.edge+2].CTime = orders[tc.edge].CTime
+		rows := collectOrders(t, &fakeOrdersHistory{orders: orders}, millis(orders[len(orders)-1].CTime), millis(orders[0].CTime), int64(tc.limit))
+		seen := map[string]int{}
+		for _, r := range rows {
+			seen[r.OrderID]++
+		}
+		for _, o := range orders {
+			if seen[o.OrdId] != 1 {
+				t.Fatalf("limit %d, tie at %d: order %s listed %d times", tc.limit, tc.edge, o.OrdId, seen[o.OrdId])
+			}
+		}
 	}
 }

@@ -177,6 +177,7 @@ func (s *futures_ordersHistory) attachLeverage(ctx context.Context, orders []ent
 
 	leverage := make(map[string]string)
 	requests := 0
+windows:
 	for end := to; end >= from && requests < closedPnlMaxRequests; end -= closedPnlWindow.Milliseconds() {
 		start := max(end-closedPnlWindow.Milliseconds()+1, from)
 		cursor := ""
@@ -184,7 +185,7 @@ func (s *futures_ordersHistory) attachLeverage(ctx context.Context, orders []ent
 			requests++
 			page, next, err := s.fetchClosedPnl(ctx, start, end, cursor, opts...)
 			if err != nil {
-				return
+				break windows
 			}
 			for _, item := range page {
 				if item.Leverage != "" {

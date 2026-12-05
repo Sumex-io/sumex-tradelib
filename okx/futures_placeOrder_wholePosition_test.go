@@ -24,7 +24,7 @@ func recordCalls(responses func(endpoint string, query map[string]string) string
 	}, &calls
 }
 
-const wholeTpAlgo = `{"data":[{"algoId":"55","instId":"DOGE-USDT-SWAP","posSide":"long","closeFraction":"1","tpTriggerPx":"0.07"}]}`
+const wholeTpAlgo = `{"data":[{"algoId":"55","algoClOrdId":"sumexTPfirstLeg","instId":"DOGE-USDT-SWAP","posSide":"long","closeFraction":"1","tpTriggerPx":"0.07"}]}`
 
 func TestPlaceWholePositionSlJoinsExistingTpAlgo(t *testing.T) {
 	call, calls := recordCalls(func(ep string, q map[string]string) string {
@@ -37,7 +37,7 @@ func TestPlaceWholePositionSlJoinsExistingTpAlgo(t *testing.T) {
 		return `{"data":[]}`
 	})
 	s := &futures_placeOrder{callAPI: call}
-	res, err := s.Symbol("DOGE-USDT-SWAP").Side(entity.SideTypeSell).PositionSide(entity.PositionSideTypeLong).Price("0.05").SlOrder(true).EntirePosition(true).Do(context.Background())
+	res, err := s.Symbol("DOGE-USDT-SWAP").Side(entity.SideTypeSell).PositionSide(entity.PositionSideTypeLong).Price("0.05").SlOrder(true).EntirePosition(true).ClientOrderID("sumexSLsecondLeg").Do(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestPlaceWholePositionSlJoinsExistingTpAlgo(t *testing.T) {
 			t.Fatalf("a second whole-position algo must not be placed: %+v", *calls)
 		}
 	}
-	if len(res) != 1 || res[0].OrderID != "55" {
+	if len(res) != 1 || res[0].OrderID != "55" || res[0].ClientOrderID != "sumexSLsecondLeg" {
 		t.Fatalf("res = %+v", res)
 	}
 }

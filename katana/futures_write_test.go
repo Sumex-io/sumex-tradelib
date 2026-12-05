@@ -2221,3 +2221,48 @@ func TestAmendOrderAcceptsSingleObjectOrderResponse(t *testing.T) {
 		t.Fatalf("replacement = %+v, want reduceOnly sell carried from the object response", placeBody.Parameters)
 	}
 }
+
+// A price-only edit of a partly filled order re-places only what is still open: originalQuantity would buy the filled part again.
+func TestAmendOrderWithoutNewSizeReplacesTheOpenRest(t *testing.T) {
+	partlyFilled := strings.Replace(plainOpenOrderFixture, `"executedQuantity":"0.00000000"`, `"executedQuantity":"0.40000000"`, 1)
+	for _, newSize := range []string{"", "  "} {
+		var placeBody katanaSignedRequest[katanaPlaceOrderParams]
+		server := muxServer(t, map[string]http.HandlerFunc{
+			"/v1/wallets":    func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, signedWalletFixture) },
+			"GET /v1/orders": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, partlyFilled) },
+			"DELETE /v1/orders": func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, `[{"orderId":"ord-1","status":"canceled"}]`)
+			},
+			"POST /v1/orders": func(w http.ResponseWriter, r *http.Request) {
+				placeBody = readSignedBody[katanaPlaceOrderParams](t, r)
+				writeJSON(t, w, placedOrderFixture)
+			},
+		})
+		c := newSigningFuturesClient(server.URL)
+		if _, err := c.NewAmendOrder().Symbol("ETH-USD").OrderID("ord-1").NewSize(newSize).NewPrice("2550").Do(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		if placeBody.Parameters.Quantity != "0.60000000" {
+			t.Fatalf("newSize %q: quantity = %q, want the open rest 0.60000000", newSize, placeBody.Parameters.Quantity)
+		}
+	}
+}
+
+func TestAmendOrderWithoutNewSizeRefusesAFilledOrderBeforeCancelling(t *testing.T) {
+	filled := strings.Replace(plainOpenOrderFixture, `"executedQuantity":"0.00000000"`, `"executedQuantity":"1.00000000"`, 1)
+	var cancelCalls int
+	server := muxServer(t, map[string]http.HandlerFunc{
+		"/v1/wallets":       func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, signedWalletFixture) },
+		"GET /v1/orders":    func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, filled) },
+		"DELETE /v1/orders": func(w http.ResponseWriter, r *http.Request) { cancelCalls++ },
+	})
+	defer server.Close()
+	c := newSigningFuturesClient(server.URL)
+	if _, err := c.NewAmendOrder().Symbol("ETH-USD").OrderID("ord-1").NewPrice("2550").Do(context.Background()); err == nil {
+		t.Fatal("want an error")
+	}
+	if cancelCalls != 0 {
+		t.Fatalf("cancel calls = %d, want 0", cancelCalls)
+	}
+}
