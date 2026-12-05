@@ -20,6 +20,7 @@ type futures_ordersHistory struct {
 	endTime   *int64
 	limit     *int64
 	page      *int64
+	brief     bool
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -47,6 +48,12 @@ func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
 	return s
 }
 
+// Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
+	return s
+}
+
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	// ------------------------------------------------
 	// 1) Общая история done orders
@@ -56,9 +63,11 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return res, err
 	}
 
-	fills, err := s.fetchFills(ctx, opts...)
-	if err != nil {
-		return res, err
+	var fills []futures_userTrade
+	if !s.brief {
+		if fills, err = s.fetchFills(ctx, opts...); err != nil {
+			return res, err
+		}
 	}
 
 	out := s.convert.convertOrdersHistory(dropInverse(normalItems, func(o futures_ordersHistory_Response) string { return o.Symbol }), sumKucoinFeesByOrder(fills))

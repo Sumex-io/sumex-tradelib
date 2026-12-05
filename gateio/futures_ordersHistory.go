@@ -29,6 +29,7 @@ type futures_ordersHistory struct {
 	endTime   *int64
 
 	withoutTriggers bool
+	brief           bool
 }
 
 func (s *futures_ordersHistory) Settle(settle string) *futures_ordersHistory {
@@ -71,6 +72,12 @@ var (
 	gateioHistoryPageSize = 1000
 	gateioHistoryMaxPages = 20
 )
+
+// Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
+	return s
+}
 
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	settleDefault := "usdt"
@@ -116,9 +123,11 @@ func (s *futures_ordersHistory) doLatest(ctx context.Context, opts ...utils.Requ
 			return res, e
 		}
 
-		fills, e := s.fetchOrderFills(ctx, opts...)
-		if e != nil {
-			return res, e
+		var fills map[string]gateioOrderFills
+		if !s.brief {
+			if fills, e = s.fetchOrderFills(ctx, opts...); e != nil {
+				return res, e
+			}
 		}
 
 		res = append(res, convertGateioFinishedOrdersToHistory(orders, fills)...)
@@ -204,13 +213,16 @@ func (s *futures_ordersHistory) doTimeRange(ctx context.Context, opts ...utils.R
 		}
 	}
 
-	trades, err := gateioPages(ctx, func(offset int) ([]gateio_myTrade, error) {
-		var page []gateio_myTrade
-		err := s.get(ctx, "/api/v4/futures/{settle}/my_trades_timerange", s.withContract(utils.Params{"from": from, "to": lastFinish, "limit": gateioHistoryPageSize, "offset": offset}), &page, opts...)
-		return page, err
-	}, nil)
-	if err != nil {
-		return res, err
+	var trades []gateio_myTrade
+	if !s.brief {
+		trades, err = gateioPages(ctx, func(offset int) ([]gateio_myTrade, error) {
+			var page []gateio_myTrade
+			err := s.get(ctx, "/api/v4/futures/{settle}/my_trades_timerange", s.withContract(utils.Params{"from": from, "to": lastFinish, "limit": gateioHistoryPageSize, "offset": offset}), &page, opts...)
+			return page, err
+		}, nil)
+		if err != nil {
+			return res, err
+		}
 	}
 	res = convertGateioFinishedOrdersToHistory(orders, sumGateioFillsByOrder(trades))
 	if !s.withoutTriggers {

@@ -19,6 +19,7 @@ type futures_ordersHistory struct {
 	endTime   *int64
 	limit     *int64
 	page      *int64
+	brief     bool
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -49,6 +50,12 @@ func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
 const ordersHistoryMaxLimit = 100
 
 var ordersHistoryMaxPages = 20
+
+// Brief reads one page, as before paging past unfilled orders: enough for the TP/SL poll.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
+	return s
+}
 
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	pageLimit := int64(ordersHistoryMaxLimit)
@@ -214,7 +221,7 @@ func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, limit int64, 
 				out = append(out, o)
 			}
 		}
-		if len(rows) < ordersHistoryMaxLimit || int64(len(out)) >= limit {
+		if s.brief || len(rows) < ordersHistoryMaxLimit || int64(len(out)) >= limit {
 			break
 		}
 		next := answ.Result.EndID

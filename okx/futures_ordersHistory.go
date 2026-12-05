@@ -27,6 +27,7 @@ type futures_ordersHistory struct {
 
 	orderID         *string
 	withoutTriggers bool
+	brief           bool
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -71,6 +72,12 @@ const ordersHistoryMaxLimit = 100
 
 var historyMaxPages = 20
 
+// Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
+	return s
+}
+
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	// -----------------------------------------
 	// 1) Обычная история filled orders
@@ -91,7 +98,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 			return res, err
 		}
 	}
-	if s.startTime != nil && *s.startTime < recentFrom && int64(len(filled)) < pageLimit {
+	if !s.brief && s.startTime != nil && *s.startTime < recentFrom && int64(len(filled)) < pageLimit {
 		end := recentFrom - 1
 		if s.endTime != nil && *s.endTime < end {
 			end = *s.endTime

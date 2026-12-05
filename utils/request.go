@@ -46,6 +46,8 @@ type Request struct {
 	TmpSig      string
 	TmpApi      string
 	TmpMemo     string
+	// Renew rebuilds the request before a retry, for venues whose signed request is single-use (a nonce).
+	Renew func() (*http.Request, error)
 }
 
 type RequestOption func(*Request) error
@@ -236,7 +238,7 @@ func fullJitter(base, max time.Duration, attempt int) time.Duration {
 
 // doWithClient — общая обвязка запроса + ретраи для безопасных методов.
 // Ретраим ТОЛЬКО GET (HEAD по желанию), POST — не ретраим (без идемпотентности).
-func doWithClient(client *http.Client, req *http.Request) (*http.Response, error) {
+func doWithClient(client *http.Client, req *http.Request, renew func() (*http.Request, error)) (*http.Response, error) {
 	// гарантируем gzip по умолчанию
 	if req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "gzip")
@@ -256,6 +258,14 @@ func doWithClient(client *http.Client, req *http.Request) (*http.Response, error
 
 	var lastNetErr error
 	for a := 1; a <= attempts; a++ {
+		if a > 1 && renew != nil {
+			fresh, err := renew()
+			if err != nil {
+				return nil, err
+			}
+			fresh.Header.Set("Accept-Encoding", req.Header.Get("Accept-Encoding"))
+			req = fresh
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -307,11 +317,11 @@ func (c *Request) DoFunc(req *http.Request) (*http.Response, error) {
 				Timeout:   defaultRequestTimeout,
 				Transport: cloneDefaultTransportWithProxy(proxyURL),
 			}
-			return doWithClient(withHostTimeout(client, req.URL), req)
+			return doWithClient(withHostTimeout(client, req.URL), req, c.Renew)
 		}
 	}
 
-	return doWithClient(withHostTimeout(defaultHTTPClient, req.URL), req)
+	return doWithClient(withHostTimeout(defaultHTTPClient, req.URL), req, c.Renew)
 }
 
 func withHostTimeout(client *http.Client, u *url.URL) *http.Client {

@@ -23,6 +23,7 @@ type futures_ordersHistory struct {
 	limit     *int64
 	page      *int64
 	orderID   *string
+	brief     bool
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -55,6 +56,12 @@ func (s *futures_ordersHistory) OrderID(orderID string) *futures_ordersHistory {
 	return s
 }
 
+// Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
+	return s
+}
+
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	if strings.TrimSpace(s.user) == "" {
 		return nil, fmt.Errorf("hyperliquid futures ordersHistory: main user address is empty")
@@ -81,14 +88,16 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return nil, err
 	}
 
-	fills, err := requestHyperliquidUserFills(ctx, hyperliquidUserTradesParams{
-		callAPI:   s.callAPI,
-		user:      s.user,
-		startTime: s.startTime,
-		errPrefix: "hyperliquid futures ordersHistory",
-	}, opts...)
-	if err != nil {
-		return nil, err
+	var fills []hlUserFill
+	if !s.brief {
+		if fills, err = requestHyperliquidUserFills(ctx, hyperliquidUserTradesParams{
+			callAPI:   s.callAPI,
+			user:      s.user,
+			startTime: s.startTime,
+			errPrefix: "hyperliquid futures ordersHistory",
+		}, opts...); err != nil {
+			return nil, err
+		}
 	}
 
 	out := s.convert.convertFuturesOrdersHistory(answ, groupHLFillsByOrder(fills))

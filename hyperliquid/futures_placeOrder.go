@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -496,6 +497,59 @@ func resolvePerpAsset(
 	}
 
 	return 0, "", fmt.Errorf("hyperliquid futures: cannot resolve perp asset for symbol %q", symbol)
+}
+
+// Coin names are the same on every network, so a leverage poll can skip reading meta.
+var (
+	perpCoinNamesMu sync.Mutex
+	perpCoinNames   map[string]string
+	perpCoinNamesAt time.Time
+)
+
+const perpCoinNamesTTL = 5 * time.Minute
+
+func resolvePerpCoin(
+	ctx context.Context,
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
+	symbol string,
+	opts ...utils.RequestOption,
+) (string, error) {
+	sym := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(symbol), "/", ""))
+	if _, e := strconv.Atoi(sym); e == nil || sym == "" {
+		_, coin, err := resolvePerpAsset(ctx, callAPI, symbol, opts...)
+		return coin, err
+	}
+	lookup := func(names map[string]string) (string, bool) {
+		if coin, ok := names[sym]; ok {
+			return coin, true
+		}
+		coin, ok := names[strings.TrimSuffix(sym, "USDC")]
+		return coin, ok
+	}
+
+	perpCoinNamesMu.Lock()
+	names, at := perpCoinNames, perpCoinNamesAt
+	perpCoinNamesMu.Unlock()
+	if coin, ok := lookup(names); ok && time.Since(at) < perpCoinNamesTTL {
+		return coin, nil
+	}
+
+	meta, err := getPerpMeta(ctx, callAPI, opts...)
+	if err != nil {
+		return "", err
+	}
+	names = make(map[string]string, len(meta.Universe))
+	for _, u := range meta.Universe {
+		name := strings.TrimSpace(u.Name)
+		names[strings.ToUpper(name)] = name
+	}
+	perpCoinNamesMu.Lock()
+	perpCoinNames, perpCoinNamesAt = names, time.Now()
+	perpCoinNamesMu.Unlock()
+	if coin, ok := lookup(names); ok {
+		return coin, nil
+	}
+	return "", fmt.Errorf("hyperliquid futures: cannot resolve perp asset for symbol %q", symbol)
 }
 
 func getPerpMeta(
