@@ -3,7 +3,10 @@ package bitget
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math/big"
 	"net/http"
+	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -62,8 +65,15 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["orderId"] = *s.orderID
 	}
 
-	if s.newSize != nil {
-		m["newSize"] = *s.newSize
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		m["newSize"] = strings.TrimSpace(*s.newSize)
+	} else {
+		// Bitget re-creates the order and wants size and price together, so a price edit sends what is still open
+		rest, err := s.openRest(ctx, opts...)
+		if err != nil {
+			return res, err
+		}
+		m["newSize"] = rest
 	}
 
 	if s.newPrice != nil {
@@ -90,4 +100,43 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return s.convert.convertPlaceOrder(answ.Result), nil
+}
+
+func (s *futures_amendOrder) openRest(ctx context.Context, opts ...utils.RequestOption) (string, error) {
+	if s.symbol == nil || s.orderID == nil {
+		return "", fmt.Errorf("bitget futures amendOrder: symbol and orderID are required to keep the size")
+	}
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/api/v2/mix/order/orders-pending", SecType: utils.SecTypeSigned}
+	r.SetParams(utils.Params{"productType": "USDT-FUTURES", "symbol": *s.symbol, "orderId": *s.orderID})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return "", err
+	}
+	var answ struct {
+		Result futures_orderList `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return "", err
+	}
+	for _, o := range answ.Result.Orders {
+		if o.OrderId != *s.orderID {
+			continue
+		}
+		size, ok := new(big.Rat).SetString(strings.TrimSpace(o.Size))
+		if !ok {
+			return "", fmt.Errorf("bitget futures amendOrder: unreadable size %q of order %s", o.Size, o.OrderId)
+		}
+		filled := new(big.Rat)
+		if v := strings.TrimSpace(o.BaseVolume); v != "" {
+			if _, ok := filled.SetString(v); !ok {
+				return "", fmt.Errorf("bitget futures amendOrder: unreadable baseVolume %q of order %s", o.BaseVolume, o.OrderId)
+			}
+		}
+		rest := new(big.Rat).Sub(size, filled)
+		if rest.Sign() <= 0 {
+			break
+		}
+		return strings.TrimRight(strings.TrimRight(rest.FloatString(16), "0"), "."), nil
+	}
+	return "", fmt.Errorf("bitget futures amendOrder: newSize is required, order %s has no open size to keep", *s.orderID)
 }

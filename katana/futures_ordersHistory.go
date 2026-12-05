@@ -169,7 +169,9 @@ func resolveMissingOrderFills(
 	mkts map[string]Market,
 	opts ...utils.RequestOption,
 ) (map[string][]katanaFill, error) {
-	windowFills, err := fetchFillsPaged(ctx, callAPI, wallet, market, start, end, opts...)
+	// Orders the bounded window misses are reconciled per order below, so its bound does not truncate the history.
+	windowCtx, _ := utils.WithTruncation(ctx)
+	windowFills, err := fetchFillsPaged(windowCtx, callAPI, wallet, market, start, end, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +400,7 @@ func fetchFillsPaged(
 	}
 
 	if truncated {
+		utils.MarkTruncated(ctx)
 		log.Printf("katana: fetchFillsPaged hit the %d-page bound for wallet=%s market=%q before the [start,end] window was exhausted; results may be incomplete", maxFillsPagingPages, wallet, market)
 	}
 

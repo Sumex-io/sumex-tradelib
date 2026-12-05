@@ -527,3 +527,45 @@ func TestOrdersHistoryCancelsWithoutFillsDoNotEndNodePaging(t *testing.T) {
 		t.Fatalf("node paging read %d of 20 filled orders", len(got))
 	}
 }
+
+// Price orders that finish between two node pages shift Gate's offsets; the cached pages and a fresh deeper one must not repeat rows.
+func TestGatePriceOrdersCacheDoesNotRepeatRowsWhenNewOnesFinish(t *testing.T) {
+	dump := loadGateDump(t)
+	withGatePageSize(t, 7)
+	from, to := int64(1796226482), int64(1796308577)
+	account := fmt.Sprint(t.Name(), time.Now().UnixNano())
+	read := func(d gateDump, start int64) []entity.Futures_OrdersHistory {
+		var calls []string
+		rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, d, true, true, &calls), account: account}).StartTime(start).EndTime(to).Do(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	read(dump, 1796300000)
+
+	shifted := dump
+	shifted.priceOrders = nil
+	for i, po := range dump.priceOrders[:7] {
+		n := map[string]interface{}{}
+		for k, v := range po {
+			n[k] = v
+		}
+		n["id"] = json.Number(fmt.Sprint(9000000000000000000 + i))
+		n["create_time"], n["finish_time"] = json.Number("1796308600"), json.Number("1796308601")
+		shifted.priceOrders = append(shifted.priceOrders, n)
+	}
+	shifted.priceOrders = append(shifted.priceOrders, dump.priceOrders...)
+
+	seen := map[string]int{}
+	for _, r := range read(shifted, from) {
+		if seen[r.OrderID]++; seen[r.OrderID] > 1 {
+			t.Fatalf("order %s listed twice", r.OrderID)
+		}
+	}
+	for id := range expectedGateRows(dump, from, to) {
+		if seen[id] != 1 {
+			t.Fatalf("order %s listed %d times", id, seen[id])
+		}
+	}
+}

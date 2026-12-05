@@ -206,13 +206,23 @@ func TestAmendRefusesBeforeCancel(t *testing.T) {
 	}
 }
 
-func TestAmendWithoutNewSizeKeepsOrigQty(t *testing.T) {
-	var calls []sentCall
-	s := &futures_amendOrder{callAPI: fakeBingx(t, "", openOrdersFixture("LONG", emptyTrigger, emptyTrigger), nil, &calls)}
-	if _, err := s.Symbol("DOGE-USDT").OrderID("2128490645928112129").NewPrice("0.051").Do(context.Background()); err != nil {
-		t.Fatal(err)
+func TestAmendWithoutNewSizeReplacesWhatIsStillOpen(t *testing.T) {
+	for _, tc := range []struct{ executed, want string }{{"0", "100"}, {"30", "70"}, {"99.5", "0.5"}} {
+		var calls []sentCall
+		open := strings.Replace(openOrdersFixture("LONG", emptyTrigger, emptyTrigger), `"executedQty":"0","status":"NEW","clientOrderId":"y"`, `"executedQty":"`+tc.executed+`","status":"PARTIALLY_FILLED","clientOrderId":"y"`, 1)
+		s := &futures_amendOrder{callAPI: fakeBingx(t, "", open, nil, &calls)}
+		if _, err := s.Symbol("DOGE-USDT").OrderID("2128490645928112129").NewPrice("0.051").Do(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q := lastCall(calls).query; q.Get("quantity") != tc.want || q.Get("clientOrderId") != "y" {
+			t.Fatalf("executed %s: replacement %v, want quantity %s and the order's clientOrderId", tc.executed, q, tc.want)
+		}
 	}
-	if q := lastCall(calls).query; q.Get("quantity") != "100" {
-		t.Fatalf("quantity %v", q)
+
+	var calls []sentCall
+	filled := strings.Replace(openOrdersFixture("LONG", emptyTrigger, emptyTrigger), `"executedQty":"0","status":"NEW"`, `"executedQty":"100","status":"NEW"`, 1)
+	s := &futures_amendOrder{callAPI: fakeBingx(t, "", filled, nil, &calls)}
+	if _, err := s.Symbol("DOGE-USDT").OrderID("2128490645928112129").NewPrice("0.051").Do(context.Background()); err == nil || len(calls) != 1 {
+		t.Fatalf("a filled order must not be canceled: err %v calls %+v", err, calls)
 	}
 }

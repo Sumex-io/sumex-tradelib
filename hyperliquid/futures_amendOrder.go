@@ -72,9 +72,6 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.orderID == nil || strings.TrimSpace(*s.orderID) == "" {
 		return nil, fmt.Errorf("hyperliquid futures amendOrder: orderID is required")
 	}
-	if s.newSize == nil || strings.TrimSpace(*s.newSize) == "" {
-		return nil, fmt.Errorf("hyperliquid futures amendOrder: newSize is required")
-	}
 	if s.newPrice == nil || strings.TrimSpace(*s.newPrice) == "" {
 		return nil, fmt.Errorf("hyperliquid futures amendOrder: newPrice is required")
 	}
@@ -89,16 +86,28 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, fmt.Errorf("hyperliquid futures amendOrder: invalid orderID %q", *s.orderID)
 	}
 
-	if parent, err := s.openParentWithTpsl(ctx, oid, opts...); err != nil {
+	open, err := s.openOrder(ctx, oid, opts...)
+	if err != nil {
 		return nil, err
-	} else if parent != nil {
-		return s.replaceWithTpsl(ctx, asset, *parent, opts...)
+	}
+	size, err := s.sizeToPlace(oid, open)
+	if err != nil {
+		return nil, err
+	}
+	if open != nil {
+		if tp, sl := open.attachedTpSl(); tp != "" || sl != "" {
+			return s.replaceWithTpsl(ctx, asset, *open, size, opts...)
+		}
 	}
 
 	isBuy := strings.EqualFold(string(*s.side), string(entity.SideTypeBuy))
 	newPx := normalizeDecimalString(strings.TrimSpace(*s.newPrice))
-	newSz := normalizeDecimalString(strings.TrimSpace(*s.newSize))
-	reduceOnly := s.reduce != nil && *s.reduce
+	newSz := normalizeDecimalString(size)
+	// modify replaces the whole order, so a reduce-only order the caller says nothing about stays reduce-only.
+	reduceOnly := open != nil && open.ReduceOnly
+	if s.reduce != nil {
+		reduceOnly = *s.reduce
+	}
 
 	cloid := ""
 	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {
@@ -192,6 +201,17 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	return res, nil
 }
 
+// sizeToPlace is newSize, or without one what is still open of the order: frontendOpenOrders' sz is the unfilled rest, origSz the size placed.
+func (s *futures_amendOrder) sizeToPlace(oid int64, open *hlFrontendOpenOrderFutures) (string, error) {
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		return strings.TrimSpace(*s.newSize), nil
+	}
+	if open == nil || utils.StringToFloat(open.Sz) <= 0 {
+		return "", fmt.Errorf("hyperliquid futures amendOrder: newSize is required, order %d has no open size to keep", oid)
+	}
+	return strings.TrimSpace(open.Sz), nil
+}
+
 // oidByCloid finds the order's id after modify: HL gives a modified order a new oid and its response does not carry it. Zero when unknown.
 func (s *futures_amendOrder) oidByCloid(ctx context.Context, cloid string, opts ...utils.RequestOption) int64 {
 	if cloid == "" || strings.TrimSpace(s.user) == "" {
@@ -219,7 +239,7 @@ func (s *futures_amendOrder) oidByCloid(ctx context.Context, cloid string, opts 
 }
 
 // modify addresses only the parent and HL does not document what happens to its normalTpsl children, so the group is re-placed whole.
-func (s *futures_amendOrder) openParentWithTpsl(ctx context.Context, oid int64, opts ...utils.RequestOption) (*hlFrontendOpenOrderFutures, error) {
+func (s *futures_amendOrder) openOrder(ctx context.Context, oid int64, opts ...utils.RequestOption) (*hlFrontendOpenOrderFutures, error) {
 	if strings.TrimSpace(s.user) == "" {
 		return nil, nil
 	}
@@ -235,26 +255,25 @@ func (s *futures_amendOrder) openParentWithTpsl(ctx context.Context, oid int64, 
 		return nil, err
 	}
 	for i := range open {
-		if open[i].Oid != oid {
-			continue
-		}
-		if tp, sl := open[i].attachedTpSl(); tp != "" || sl != "" {
+		if open[i].Oid == oid {
 			return &open[i], nil
 		}
-		return nil, nil
 	}
 	return nil, nil
 }
 
-func (s *futures_amendOrder) replaceWithTpsl(ctx context.Context, asset int, parent hlFrontendOpenOrderFutures, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
+func (s *futures_amendOrder) replaceWithTpsl(ctx context.Context, asset int, parent hlFrontendOpenOrderFutures, size string, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
 	tp, sl := parent.attachedTpSl()
 	place := &futures_placeOrder{callAPI: s.callAPI}
 	place.Symbol(strings.TrimSpace(*s.symbol)).
 		Side(*s.side).
-		Size(strings.TrimSpace(*s.newSize)).
+		Size(size).
 		Price(strings.TrimSpace(*s.newPrice)).
 		OrderType(entity.OrderTypeLimit).
-		Reduce(parent.ReduceOnly || (s.reduce != nil && *s.reduce))
+		Reduce(parent.ReduceOnly)
+	if s.reduce != nil {
+		place.Reduce(*s.reduce)
+	}
 	if tp != "" {
 		place.TpPrice(tp)
 	}

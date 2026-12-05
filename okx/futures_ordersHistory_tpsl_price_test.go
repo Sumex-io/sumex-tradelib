@@ -31,3 +31,51 @@ func TestTriggeredTpSlKeepsTheTriggerPrice(t *testing.T) {
 		t.Fatal("testdata has no triggered TP/SL merged with its algo row")
 	}
 }
+
+// A whole-position or oco algo carries both legs; actualSide says which one fired.
+func TestTriggeredLegOfTwoLegAlgoIsTheOneThatFired(t *testing.T) {
+	orders := loadTestdata[futures_ordersHistory_Response](t, "orders-history-swap-2026-12-03.json")
+	algos := loadTestdata[futures_algoOrderHistory](t, "orders-algo-history-2026-12-03.json")
+	legs := map[string]futures_algoOrderHistory{}
+	for i := range algos {
+		if i%2 == 1 {
+			algos[i].OrdType = "oco"
+		}
+		if algos[i].ActualSide == "sl" {
+			algos[i].TpTriggerPx = "0.07"
+		} else {
+			algos[i].SlTriggerPx = "0.04"
+		}
+		legs[algos[i].AlgoId] = algos[i]
+	}
+	orphan := algos[0]
+	orphan.AlgoId, orphan.AlgoClOrdId = "orphan", ""
+	algos = append(algos, orphan)
+
+	rows := collectOrders(t, &fakeOrdersHistory{orders: orders, algos: algos}, millis(orders[len(orders)-1].CTime), millis(orders[0].CTime), 100)
+	merged, sawOrphan := 0, false
+	for _, r := range rows {
+		if r.OrderID == "orphan" {
+			sawOrphan = true
+			if r.Side != "SELL" || r.PositionSide != "LONG" || !r.SlOrder || r.TpOrder || r.Price != orphan.SlTriggerPx {
+				t.Fatalf("unmatched algo row %+v", r)
+			}
+			continue
+		}
+		a, ok := legs[r.PositionID]
+		if !ok || r.Type == "CONDITIONAL" {
+			continue
+		}
+		merged++
+		wantPrice := a.TpTriggerPx
+		if a.ActualSide == "sl" {
+			wantPrice = a.SlTriggerPx
+		}
+		if r.TpOrder != (a.ActualSide == "tp") || r.SlOrder != (a.ActualSide == "sl") || r.Price != wantPrice {
+			t.Fatalf("order %s fired by %s: tp=%v sl=%v price %q, want %q", r.OrderID, a.ActualSide, r.TpOrder, r.SlOrder, r.Price, wantPrice)
+		}
+	}
+	if merged != len(legs) || !sawOrphan {
+		t.Fatalf("merged %d of %d, orphan seen %v", merged, len(legs), sawOrphan)
+	}
+}

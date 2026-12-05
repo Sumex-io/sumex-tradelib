@@ -52,7 +52,7 @@ func (s *futures_fundingHistory) EndTime(endTime int64) *futures_fundingHistory 
 	return s
 }
 
-// Do reads GET /openApi/swap/v2/user/income incomeType=FUNDING_FEE in 7-day windows; full pages split, the row order is undocumented.
+// Do reads GET /openApi/swap/v2/user/income incomeType=FUNDING_FEE in 7-day windows; full pages split, the row order is undocumented. The request budget is per call.
 func (s *futures_fundingHistory) Do(ctx context.Context, opts ...utils.RequestOption) ([]entity.Futures_FundingHistory, error) {
 	if s.startTime == nil {
 		return nil, errors.New("bingx futures fundingHistory: startTime is required")
@@ -62,12 +62,18 @@ func (s *futures_fundingHistory) Do(ctx context.Context, opts ...utils.RequestOp
 		end = *s.endTime
 	}
 	var rows []futures_income
+	requests := 0
 	for windowEnd := end; windowEnd >= *s.startTime; windowEnd -= bingxIncomeWindowMs {
+		if requests >= bingxIncomeMaxRequests {
+			utils.MarkTruncated(ctx)
+			break
+		}
 		windowStart := windowEnd - bingxIncomeWindowMs + 1
 		if windowStart < *s.startTime {
 			windowStart = *s.startTime
 		}
-		window, err := utils.CollectBySplitting(ctx, windowStart, windowEnd, bingxIncomePageLimit, bingxIncomeMaxRequests, func(from, to int64) ([]futures_income, error) {
+		window, err := utils.CollectBySplitting(ctx, windowStart, windowEnd, bingxIncomePageLimit, bingxIncomeMaxRequests-requests, func(from, to int64) ([]futures_income, error) {
+			requests++
 			m := utils.Params{"incomeType": "FUNDING_FEE", "startTime": from, "endTime": to, "limit": bingxIncomePageLimit}
 			if s.symbol != nil && *s.symbol != "" {
 				m["symbol"] = *s.symbol

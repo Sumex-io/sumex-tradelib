@@ -4,10 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
 )
 
@@ -77,8 +80,8 @@ func TestOrdersHistoryPagesShareOneAlgoHistoryRead(t *testing.T) {
 	if pages < 2 {
 		t.Fatalf("pages = %d, the dump must span several", pages)
 	}
-	if algoReads != 1 {
-		t.Fatalf("algo history read %d times over %d pages, want 1", algoReads, pages+1)
+	if algoReads != 2 {
+		t.Fatalf("algo history read %d times over %d pages, want 2 (conditional and oco)", algoReads, pages+1)
 	}
 	if len(seen) != len(orders) || tpsl != len(algos) {
 		t.Fatalf("orders %d/%d, TP/SL marked %d/%d", len(seen), len(orders), tpsl, len(algos))
@@ -95,8 +98,8 @@ func TestOrdersHistoryPagesShareOneAlgoHistoryRead(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if n := countEndpoint(f.endpoints, "/api/v5/trade/orders-algo-history"); n != 3 {
-		t.Fatalf("algo history read %d times, want 3", n)
+	if n := countEndpoint(f.endpoints, "/api/v5/trade/orders-algo-history"); n != 6 {
+		t.Fatalf("algo history read %d times, want 6", n)
 	}
 }
 
@@ -121,7 +124,52 @@ func TestOrdersHistoryDoesNotCacheAFailedAlgoRead(t *testing.T) {
 	if _, err := c.NewOrdersHistory().Limit(10).Do(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 {
-		t.Fatalf("algo calls = %d, want 2", calls)
+	if calls != 3 {
+		t.Fatalf("algo calls = %d, want 3", calls)
+	}
+}
+
+// A TP/SL that fires inside the cache window must not leave its fill unmarked until the cache expires.
+func TestOrdersHistoryRereadsAlgoHistoryForAFillItDoesNotKnow(t *testing.T) {
+	orders := loadTestdata[futures_ordersHistory_Response](t, "orders-history-swap-2026-12-03.json")
+	algos := loadTestdata[futures_algoOrderHistory](t, "orders-algo-history-2026-12-03.json")
+	fired := algos[0]
+	var fill futures_ordersHistory_Response
+	f := &fakeOrdersHistory{algos: algos[1:]}
+	for _, o := range orders {
+		if o.AlgoId == fired.AlgoId {
+			fill = o
+			continue
+		}
+		f.orders = append(f.orders, o)
+	}
+	now := time.Now().UnixMilli()
+	start := millis(orders[len(orders)-1].CTime)
+	c, mu := newOKXFake(t, f, "key-"+t.Name())
+	read := func() []entity.Futures_OrdersHistory {
+		rows, err := c.NewOrdersHistory().StartTime(start).EndTime(now + 60_000).Do(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	read()
+
+	mu.Lock()
+	fill.CTime, fill.UTime = strconv.FormatInt(now, 10), strconv.FormatInt(now, 10)
+	f.orders = append(f.orders, fill)
+	f.algos = append(f.algos, fired)
+	mu.Unlock()
+	for _, r := range read() {
+		if r.OrderID == fill.OrdId && !r.SlOrder {
+			t.Fatalf("fill of the fired SL is not marked: %+v", r)
+		}
+	}
+	read()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if n := countEndpoint(f.endpoints, "/api/v5/trade/orders-algo-history"); n != 4 {
+		t.Fatalf("algo history read %d times, want 4: once, again for the unknown fill, then cached", n)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -89,9 +90,11 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, fmt.Errorf("bingx futures amendOrder: only LIMIT orders can be amended, order %s is %s", orderID, o.Type)
 	}
 
-	size := o.OrigQty
+	var size string
 	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
 		size = strings.TrimSpace(*s.newSize)
+	} else if size, err = remainingQty(o.OrigQty, o.ExecutedQty); err != nil {
+		return nil, fmt.Errorf("bingx futures amendOrder: order %s: %w", orderID, err)
 	}
 	positionSide := strings.ToUpper(strings.TrimSpace(o.PositionSide))
 	if positionSide == "" {
@@ -118,6 +121,8 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {
 		place.ClientOrderID(strings.TrimSpace(*s.clientOrderID))
+	} else if o.ClientOrderId != "" {
+		place.ClientOrderID(o.ClientOrderId)
 	}
 
 	if _, err := (&futures_cancelOrder{callAPI: s.callAPI}).Symbol(symbol).OrderID(orderID).Do(ctx, opts...); err != nil {
@@ -128,4 +133,23 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, fmt.Errorf("bingx futures amendOrder: order %s was canceled but its replacement failed: %w", orderID, err)
 	}
 	return res, nil
+}
+
+// remainingQty is what a partially filled order still has open; the filled part must not be placed again.
+func remainingQty(orig, executed string) (string, error) {
+	o, ok := new(big.Rat).SetString(strings.TrimSpace(orig))
+	if !ok {
+		return "", fmt.Errorf("unreadable origQty %q", orig)
+	}
+	e := new(big.Rat)
+	if strings.TrimSpace(executed) != "" {
+		if _, ok := e.SetString(strings.TrimSpace(executed)); !ok {
+			return "", fmt.Errorf("unreadable executedQty %q", executed)
+		}
+	}
+	left := new(big.Rat).Sub(o, e)
+	if left.Sign() <= 0 {
+		return "", fmt.Errorf("nothing left open (origQty %s, executedQty %s)", orig, executed)
+	}
+	return strings.TrimRight(strings.TrimRight(left.FloatString(16), "0"), "."), nil
 }

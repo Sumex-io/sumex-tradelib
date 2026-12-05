@@ -3,6 +3,8 @@ package binance
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -74,8 +76,15 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["orderId"] = *s.orderID
 	}
 
-	if s.newSize != nil {
-		m["quantity"] = *s.newSize
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		m["quantity"] = strings.TrimSpace(*s.newSize)
+	} else {
+		// quantity is mandatory and counts the filled part too, so a price edit re-sends the order's own origQty
+		origQty, err := s.origQty(ctx, opts...)
+		if err != nil {
+			return res, err
+		}
+		m["quantity"] = origQty
 	}
 
 	if s.newPrice != nil {
@@ -97,4 +106,29 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return s.convert.convertPlaceOrder(answ), nil
+}
+
+func (s *futures_amendOrder) origQty(ctx context.Context, opts ...utils.RequestOption) (string, error) {
+	if s.symbol == nil || s.orderID == nil {
+		return "", errors.New("binance futures amendOrder: symbol and orderID are required to keep the size")
+	}
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/fapi/v1/order", SecType: utils.SecTypeSigned}
+	if s.isCOINM {
+		r.Endpoint = "/dapi/v1/order"
+	}
+	r.SetParams(utils.Params{"symbol": *s.symbol, "orderId": *s.orderID})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return "", err
+	}
+	var order struct {
+		OrigQty string `json:"origQty"`
+	}
+	if err := json.Unmarshal(data, &order); err != nil {
+		return "", err
+	}
+	if utils.StringToFloat(order.OrigQty) <= 0 {
+		return "", fmt.Errorf("binance futures amendOrder: newSize is required, order %s has no size to keep", *s.orderID)
+	}
+	return order.OrigQty, nil
 }
