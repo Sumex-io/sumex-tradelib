@@ -154,36 +154,26 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		}
 	}
 
-	for _, a := range algoOut {
-		if a.PositionID != "" {
-			if idx, ok := indexByAlgoID[a.PositionID]; ok {
-				if a.TpOrder {
-					out[idx].TpOrder = true
-				}
-				if a.SlOrder {
-					out[idx].SlOrder = true
-				}
-				continue
-			}
+	// A triggered TP/SL fills as a market order without a price; the trigger price lives on the algo row.
+	mark := func(idx int, a entity.Futures_OrdersHistory) {
+		out[idx].TpOrder = out[idx].TpOrder || a.TpOrder
+		out[idx].SlOrder = out[idx].SlOrder || a.SlOrder
+		if utils.StringToFloat(out[idx].Price) == 0 {
+			out[idx].Price = a.Price
 		}
-
+	}
+	for _, a := range algoOut {
+		if idx, ok := indexByAlgoID[a.PositionID]; ok && a.PositionID != "" {
+			mark(idx, a)
+			continue
+		}
 		if a.ClientOrderID != "" {
 			if idx, ok := indexByAlgoClOrdID[a.ClientOrderID]; ok {
-				if a.TpOrder {
-					out[idx].TpOrder = true
-				}
-				if a.SlOrder {
-					out[idx].SlOrder = true
-				}
+				mark(idx, a)
 				continue
 			}
 			if idx, ok := indexByAttachAlgoClOrdID[a.ClientOrderID]; ok {
-				if a.TpOrder {
-					out[idx].TpOrder = true
-				}
-				if a.SlOrder {
-					out[idx].SlOrder = true
-				}
+				mark(idx, a)
 				continue
 			}
 		}
