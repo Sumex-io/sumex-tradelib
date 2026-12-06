@@ -34,8 +34,13 @@ func (s *futures_getPositions) Do(ctx context.Context, opts ...utils.RequestOpti
 	res = s.convert.convertPositions(answ)
 	if len(res) > 0 {
 		marks := s.markPrices(ctx, opts...)
+		// A position row carries no mode, so it comes from the account; a failed read keeps hedge.
+		mode, modeErr := (&futures_getPositionMode{callAPI: s.callAPI}).Do(ctx, opts...)
 		for i := range res {
 			res[i].MarkPrice = marks[res[i].Symbol]
+			if modeErr == nil {
+				res[i].HedgeMode = mode.HedgeMode
+			}
 		}
 	}
 	return res, nil

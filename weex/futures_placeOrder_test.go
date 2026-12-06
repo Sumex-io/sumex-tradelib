@@ -81,3 +81,44 @@ func TestPlaceOrderLimitAttachesTpsl(t *testing.T) {
 		})
 	}
 }
+
+func TestPlaceOrderOneWaySendsTheSideTheOrderOpensOrCloses(t *testing.T) {
+	cases := []struct {
+		name, side, kind, positionSide, want string
+	}{
+		{"open buy", "BUY", "open", "BOTH", "LONG"},
+		{"open sell", "SELL", "open", "BOTH", "SHORT"},
+		{"reduce sell", "SELL", "reduce", "BOTH", "LONG"},
+		{"reduce buy", "BUY", "reduce", "BOTH", "SHORT"},
+		{"tp sell", "SELL", "tp", "BOTH", "LONG"},
+		{"sl buy", "BUY", "sl", "", "SHORT"},
+		{"hedge keeps short", "BUY", "reduce", "SHORT", "SHORT"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := `{"orderId":"1","success":true}`
+			if c.kind == "tp" || c.kind == "sl" {
+				resp = `[{"orderId":1,"success":true}]`
+			}
+			s, body, _ := capturePlaceOrder(t, resp)
+			s.Symbol("BTCUSDT").Side(entity.SideType(c.side)).Size("1").Price("70000").OrderType(entity.OrderTypeLimit).ClientOrderID("c1")
+			if c.positionSide != "" {
+				s.PositionSide(entity.PositionSideType(c.positionSide))
+			}
+			switch c.kind {
+			case "reduce":
+				s.Reduce(true)
+			case "tp":
+				s.TpOrder(true)
+			case "sl":
+				s.SlOrder(true)
+			}
+			if _, err := s.Do(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := (*body)["positionSide"]; got != c.want {
+				t.Fatalf("positionSide = %v, want %s", got, c.want)
+			}
+		})
+	}
+}

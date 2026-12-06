@@ -105,6 +105,22 @@ func (s *futures_placeOrder) PositionSide(positionSide entity.PositionSideType) 
 	return s
 }
 
+// WeEx takes only LONG or SHORT, also on a one-way account, so BOTH becomes the side the order opens or closes.
+func (s *futures_placeOrder) weexPositionSide() string {
+	positionSide := ""
+	if s.positionSide != nil {
+		positionSide = strings.ToUpper(string(*s.positionSide))
+	}
+	if positionSide == "LONG" || positionSide == "SHORT" || s.side == nil {
+		return positionSide
+	}
+	closing := s.reduce != nil && *s.reduce || s.tpOrder != nil && *s.tpOrder || s.slOrder != nil && *s.slOrder
+	if buy := strings.ToUpper(string(*s.side)) == "BUY"; buy != closing {
+		return "LONG"
+	}
+	return "SHORT"
+}
+
 func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
 	if s.tpOrder != nil && *s.tpOrder && s.slOrder != nil && *s.slOrder {
 		return res, errors.New("TpOrder and SlOrder cannot both be true")
@@ -134,8 +150,8 @@ func (s *futures_placeOrder) doNormalOrder(ctx context.Context, opts ...utils.Re
 		m["side"] = strings.ToUpper(string(*s.side))
 	}
 
-	if s.positionSide != nil {
-		m["positionSide"] = strings.ToUpper(string(*s.positionSide))
+	if positionSide := s.weexPositionSide(); positionSide != "" {
+		m["positionSide"] = positionSide
 	}
 
 	if s.orderType != nil {
@@ -204,7 +220,8 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 	if s.symbol == nil || *s.symbol == "" {
 		return res, errors.New("symbol is required")
 	}
-	if s.positionSide == nil {
+	positionSide := s.weexPositionSide()
+	if positionSide == "" {
 		return res, errors.New("position side is required")
 	}
 	if s.price == nil || *s.price == "" {
@@ -233,7 +250,7 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 		"clientAlgoId": clientAlgoID,
 		"planType":     planType,
 		"triggerPrice": *s.price,
-		"positionSide": strings.ToUpper(string(*s.positionSide)),
+		"positionSide": positionSide,
 	}
 
 	// Without a quantity WeEx sets the TP/SL on the whole position; any quantity, even the full size, makes it partial.

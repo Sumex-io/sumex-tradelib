@@ -188,11 +188,6 @@ func (c *futures_converts) convertPlaceOrder(in futures_placeOrder_Response) (ou
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {
 	for _, item := range answ {
-		// hedgeMode := false
-		// if item.SeparatedMode == "SEPARATED" {
-		// 	hedgeMode = true
-		// }
-
 		if strings.ToUpper(item.MarginType) == "CROSSED" {
 			item.MarginType = string(entity.MarginModeTypeCross)
 		} else {
@@ -215,11 +210,10 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 			RealizedProfit:   "",
 			Notional:         item.OpenValue,
 			Margin:           weexPositionMargin(item),
-			// HedgeMode:        hedgeMode,
-			HedgeMode:  true,
-			MarginMode: strings.ToUpper(item.MarginType),
-			CreateTime: item.CreatedTime,
-			UpdateTime: item.UpdatedTime,
+			HedgeMode:        true,
+			MarginMode:       strings.ToUpper(item.MarginType),
+			CreateTime:       item.CreatedTime,
+			UpdateTime:       item.UpdatedTime,
 		})
 	}
 	return res
