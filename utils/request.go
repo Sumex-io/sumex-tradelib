@@ -2,6 +2,7 @@ package utils
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -222,6 +223,20 @@ func parseRetryAfter(h string) time.Duration {
 	return 0
 }
 
+// A longer wait than this outlives the caller's timeout, so the venue's answer goes back as is.
+const maxRetryAfter = 10 * time.Second
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func fullJitter(base, max time.Duration, attempt int) time.Duration {
 	if attempt < 1 {
 		attempt = 1
@@ -269,9 +284,11 @@ func doWithClient(client *http.Client, req *http.Request, renew func() (*http.Re
 
 		resp, err := client.Do(req)
 		if err != nil {
-			if retryable && a < attempts && isNetErr(err) {
+			if retryable && a < attempts && req.Context().Err() == nil && isNetErr(err) {
 				lastNetErr = err
-				time.Sleep(fullJitter(baseDelay, maxDelay, a))
+				if sleepErr := sleepCtx(req.Context(), fullJitter(baseDelay, maxDelay, a)); sleepErr != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, err
@@ -285,12 +302,17 @@ func doWithClient(client *http.Client, req *http.Request, renew func() (*http.Re
 		if retryable && a < attempts && shouldRetryStatus(resp.StatusCode) {
 			delay := fullJitter(baseDelay, maxDelay, a)
 			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				if ra > maxRetryAfter {
+					return resp, nil
+				}
 				delay = ra
 			}
 
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			time.Sleep(delay)
+			if err := sleepCtx(req.Context(), delay); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
