@@ -30,3 +30,24 @@ func TestPositionsLiquidationAndMargin(t *testing.T) {
 		})
 	}
 }
+
+func TestPositionsIsolatedMaintenanceMarginFromRiskRate(t *testing.T) {
+	cases := []struct{ name, payload, want string }{
+		{"isolated long from a live answer", `{"isolated":true,"margin":"0.6015","riskRate":"0.0220"}`, "0.013233"},
+		{"cross keeps the UI estimate", `{"isolated":false,"margin":"0.6015","riskRate":"0.0220"}`, ""},
+		{"no risk rate", `{"isolated":true,"margin":"0.6015"}`, ""},
+		{"zero margin", `{"isolated":true,"margin":"0","riskRate":"0.0220"}`, ""},
+	}
+	c := &futures_converts{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var p futures_Position
+			if err := json.Unmarshal([]byte(tc.payload), &p); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.convertPositions([]futures_Position{p})[0].MaintenanceMargin; got != tc.want {
+				t.Fatalf("maintenance margin %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

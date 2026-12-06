@@ -2,6 +2,7 @@ package bingx
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -313,26 +314,36 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 			marginMode = string(entity.MarginModeTypeCross)
 		}
 		res = append(res, entity.Futures_Positions{
-			Symbol:           item.Symbol,
-			PositionSide:     item.PositionSide,
-			PositionID:       item.PositionId,
-			PositionSize:     item.PositionAmt,
-			EntryPrice:       item.AvgPrice,
-			MarkPrice:        item.MarkPrice,
-			LiquidationPrice: item.LiquidationPrice.String(),
-			UnRealizedProfit: item.UnrealizedProfit,
-			RealizedProfit:   item.RealisedProfit,
-			Notional:         item.PositionValue,
-			Margin:           firstNonEmpty(item.InitialMargin, item.Margin),
-			// MarginRatio:      item.Maintenance_rate,
-			Leverage:   utils.Int64ToString(item.Leverage),
-			MarginMode: marginMode,
-			HedgeMode:  hedgeMode,
-			CreateTime: item.CreateTime,
-			UpdateTime: item.UpdateTime,
+			Symbol:            item.Symbol,
+			PositionSide:      item.PositionSide,
+			PositionID:        item.PositionId,
+			PositionSize:      item.PositionAmt,
+			EntryPrice:        item.AvgPrice,
+			MarkPrice:         item.MarkPrice,
+			LiquidationPrice:  item.LiquidationPrice.String(),
+			UnRealizedProfit:  item.UnrealizedProfit,
+			RealizedProfit:    item.RealisedProfit,
+			Notional:          item.PositionValue,
+			Margin:            firstNonEmpty(item.InitialMargin, item.Margin),
+			MaintenanceMargin: isolatedMaintenanceMargin(item),
+			Leverage:          utils.Int64ToString(item.Leverage),
+			MarginMode:        marginMode,
+			HedgeMode:         hedgeMode,
+			CreateTime:        item.CreateTime,
+			UpdateTime:        item.UpdateTime,
 		})
 	}
 	return res
+}
+
+// BingX sends no maintenance margin, only riskRate = maintenance margin / position margin (PnL included);
+// on cross the rate is not checked against the account, so the UI keeps its own estimate there.
+func isolatedMaintenanceMargin(item futures_Position) string {
+	maintenance := utils.StringToFloat(item.RiskRate) * utils.StringToFloat(item.Margin)
+	if !item.Isolated || maintenance <= 0 {
+		return ""
+	}
+	return utils.FloatToStringAll(math.Round(maintenance*1e8) / 1e8)
 }
 
 func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Response) (out []entity.Futures_OrdersHistory) {
