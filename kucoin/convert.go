@@ -3,6 +3,7 @@ package kucoin
 import (
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -308,6 +309,15 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 	return res
 }
 
+// KuCoin clamps an unreachable long liquidation to the minimum price; 0 is how every venue says "none".
+func liquidationPrice(raw utils.NumString, positionSide string, markPrice float64) string {
+	liq, err := strconv.ParseFloat(raw.String(), 64)
+	if err == nil && positionSide == "LONG" && liq > 0 && markPrice > 0 && liq <= markPrice/1000 {
+		return "0"
+	}
+	return raw.String()
+}
+
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {
 	for _, item := range answ {
 
@@ -339,7 +349,7 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 			UnRealizedProfit:  utils.FloatToStringAll(item.UnrealisedPnl),
 			RealizedProfit:    utils.FloatToStringAll(item.RealisedPnl),
 			Notional:          utils.FloatToStringAll(item.CurrentCost),
-			LiquidationPrice:  item.LiquidationPrice.String(),
+			LiquidationPrice:  liquidationPrice(item.LiquidationPrice, positionSide, item.MarkPrice),
 			Margin:            item.PosInit.String(),
 			MaintenanceMargin: item.PosMaint.String(),
 			HedgeMode:         hedgeMode,

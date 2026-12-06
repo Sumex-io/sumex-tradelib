@@ -93,7 +93,9 @@ func TestFuturesPositionsLiquidationAndMargin(t *testing.T) {
 		wantLiq, wantMarg, wantM string
 	}{
 		{"isolated (numbers)", `{"symbol":"XBTUSDTM","isOpen":true,"positionSide":"LONG","currentQty":1,"posInit":20.0027333373,"posMaint":0.552044022,"liquidationPrice":100475.86,"leverage":6}`, "100475.86", "20.0027333373", "0.552044022"},
-		{"cross (strings)", `{"symbol":"XBTUSDTM","isOpen":true,"positionSide":"BOTH","currentQty":1,"posInit":"1.5712142851","posMaint":"0.1469945159","liquidationPrice":"0.00001","leverage":14}`, "0.00001", "1.5712142851", "0.1469945159"},
+		{"cross long, unreachable", `{"symbol":"DOGEUSDTM","isOpen":true,"positionSide":"BOTH","currentQty":1,"markPrice":0.0437,"posInit":"1.5712142851","posMaint":"0.1469945159","liquidationPrice":"0.00001","leverage":10}`, "0", "1.5712142851", "0.1469945159"},
+		{"cross long, reachable", `{"symbol":"DOGEUSDTM","isOpen":true,"positionSide":"BOTH","currentQty":1,"markPrice":0.0439,"posInit":"1","posMaint":"0.1","liquidationPrice":"0.03465","leverage":10}`, "0.03465", "1", "0.1"},
+		{"cross short", `{"symbol":"DOGEUSDTM","isOpen":true,"positionSide":"BOTH","currentQty":-1,"markPrice":0.0437,"posInit":"1","posMaint":"0.1","liquidationPrice":"0.23436","leverage":10}`, "0.23436", "1", "0.1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
