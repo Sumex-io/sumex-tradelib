@@ -38,27 +38,17 @@ func (c *SpotClient) callAPI(ctx context.Context, r *utils.Request, opts ...util
 		r.BaseURL = c.GateWay
 	}
 	r.TimeOffset = c.TimeOffset
-	r.TmpApi = c.apiKey
-	r.TmpSig = c.secretKey
 
 	opts = append(opts, createFullURL, createBody, createSign, createHeaders, createReq)
-	err = r.ParseRequest(opts...)
+	req, err := r.Build(ctx, c.apiKey, c.secretKey, "", opts...)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
-
 	}
 
 	c.debug("FullURL %s\n", r.FullURL)
 	c.debug("Body %s\n", r.BodyString)
 	c.debug("Sign %s\n", r.Sign)
 	c.debug("Headers %+v\n", r.Header)
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
-	if err != nil {
-		return []byte{}, &http.Header{}, err
-	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
 	c.debug("request: %#v\n", req)
 
 	res, err := r.DoFunc(req)
@@ -106,28 +96,18 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 		r.BaseURL = c.GateWay
 	}
 	r.TimeOffset = c.TimeOffset
-	r.TmpApi = c.apiKey
-	r.TmpSig = c.secretKey
 	r.RecvWindow = 10000
 
 	opts = append(opts, createFullURL, createBody, createSign, createHeaders, createReq)
-	err = r.ParseRequest(opts...)
+	req, err := r.Build(ctx, c.apiKey, c.secretKey, "", opts...)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
-
 	}
 
 	c.debug("FullURL %s\n", r.FullURL)
 	c.debug("Body %s\n", r.BodyString)
 	c.debug("Sign %s\n", r.Sign)
 	c.debug("Headers %+v\n", r.Header)
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
-	if err != nil {
-		return []byte{}, &http.Header{}, err
-	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
 	c.debug("request: %#v\n", req)
 
 	res, err := r.DoFunc(req)

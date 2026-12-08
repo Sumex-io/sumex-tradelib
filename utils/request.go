@@ -47,7 +47,8 @@ type Request struct {
 	TmpSig      string
 	TmpApi      string
 	TmpMemo     string
-	// Renew rebuilds the request before a retry, for venues whose signed request is single-use (a nonce).
+	// Renew rebuilds the request before a retry, for venues whose signed request is single-use (a nonce)
+	// or expires (a timestamp older than the receive window).
 	Renew func() (*http.Request, error)
 }
 
@@ -172,6 +173,26 @@ func (r *Request) ParseRequest(opts ...RequestOption) error {
 		}
 	}
 	return nil
+}
+
+// Build signs r into an http.Request and keeps the same build as Renew, so a retried read carries a
+// fresh timestamp: the venue rejects one older than its receive window.
+func (r *Request) Build(ctx context.Context, apiKey, secretKey, memo string, opts ...RequestOption) (*http.Request, error) {
+	baseHeader := r.Header
+	build := func() (*http.Request, error) {
+		r.Header, r.TmpApi, r.TmpSig, r.TmpMemo = baseHeader, apiKey, secretKey, memo
+		if err := r.ParseRequest(opts...); err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, r.Method, r.FullURL, r.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Header = r.Header
+		return req, nil
+	}
+	r.Renew = build
+	return build()
 }
 
 func (c *Request) ReadAllBody(r io.Reader, content string) ([]byte, error) {
