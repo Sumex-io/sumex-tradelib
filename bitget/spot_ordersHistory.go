@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -45,12 +46,42 @@ func (s *spot_ordersHistory) Page(page int64) *spot_ordersHistory {
 	return s
 }
 
+// Do reads GET /api/v2/spot/trade/history-orders in 30-day windows; full windows split, the row order is not established.
 func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Spot_OrdersHistory, err error) {
+	if s.startTime == nil {
+		rows, err := s.fetch(ctx, s.startTime, s.endTime, s.limit, opts...)
+		return s.convert.convertOrdersHistory(rows), err
+	}
+	end := time.Now().UnixMilli()
+	if s.endTime != nil {
+		end = *s.endTime
+	}
+	rows, err := utils.ReadHistory(ctx, utils.HistoryRead[spot_ordersHistory_Response]{
+		Start:      *s.startTime,
+		End:        end,
+		Limit:      historyLimit(s.limit),
+		Window:     historyWindowMs,
+		MaxWindows: historyMaxWindows,
+		PageLimit:  ordersHistoryMaxLimit,
+		Order:      utils.PageOrderUnknown,
+		TimeOf:     func(r spot_ordersHistory_Response) int64 { return utils.StringToInt64(r.CTime) },
+		KeyOf:      func(r spot_ordersHistory_Response) string { return r.OrderId },
+		Fetch: func(from, to int64, limit int) ([]spot_ordersHistory_Response, error) {
+			pageLimit := int64(limit)
+			return s.fetch(ctx, &from, &to, &pageLimit, opts...)
+		},
+	})
+	if err != nil {
+		return res, err
+	}
+	return s.convert.convertOrdersHistory(rows), nil
+}
+
+func (s *spot_ordersHistory) fetch(ctx context.Context, startTime, endTime, limit *int64, opts ...utils.RequestOption) ([]spot_ordersHistory_Response, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v2/spot/trade/history-orders",
-		// Endpoint: "/api/v2/spot/trade/fills",
-		SecType: utils.SecTypeSigned,
+		SecType:  utils.SecTypeSigned,
 	}
 
 	m := utils.Params{"status": "FILLED"}
@@ -58,34 +89,29 @@ func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if limit != nil && *limit > 0 {
+		m["limit"] = *limit
 	}
-	// if s.page != nil && *s.page > 0 {
-	// 	m["pageIndex"] = *s.page
-	// }
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
+	if startTime != nil {
+		m["startTime"] = *startTime
 	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if endTime != nil {
+		m["endTime"] = *endTime
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ struct {
 		Result []spot_ordersHistory_Response `json:"data"`
 	}
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	return s.convert.convertOrdersHistory(answ.Result), nil
+	return answ.Result, nil
 }
 
 // type spot_ordersHistory_Response struct {

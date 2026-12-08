@@ -2,6 +2,7 @@ package bybit
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -67,12 +68,18 @@ func (c *spot_converts) convertBalance(in []spot_Balance) (out []entity.AssetsBa
 				TotalPositionMM: item.TotalPositionMM,
 				TotalPositionIM: item.TotalPositionIM,
 				UnrealisedPnl:   item.UnrealisedPnl,
+				Available:       unifiedAvailable(item.Equity, item.Locked, item.TotalPositionIM),
 				// Locked: utils.FloatToStringAll(utils.StringToFloat(item.TotalPositionIM) + utils.StringToFloat(item.Locked) + utils.StringToFloat(item.UnrealisedPnl)),
 				// Locked: utils.FloatToStringAll(utils.StringToFloat(item.TotalPositionIM) - utils.StringToFloat(item.TotalPositionMM) + utils.StringToFloat(item.UnrealisedPnl)),
 			})
 		}
 	}
 	return out
+}
+
+// unifiedAvailable: the unified account backs open positions with the same equity, so their initial margin is not free.
+func unifiedAvailable(equity, locked, positionIM string) string {
+	return utils.FloatToStringAll(math.Max(0, utils.StringToFloat(equity)-(utils.StringToFloat(locked)+utils.StringToFloat(positionIM))))
 }
 
 func (c *spot_converts) convertInstrumentsInfo(in []spot_instrumentsInfo) (out []entity.Spot_InstrumentsInfo) {

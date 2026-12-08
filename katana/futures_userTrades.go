@@ -2,8 +2,8 @@ package katana
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -40,43 +40,19 @@ func (s *futures_userTrades) Limit(limit int64) *futures_userTrades {
 	return s
 }
 
-// Do maps GET /v1/fills. No client-side filter drops rows here, so unlike positionsHistory a single
-// request cannot under-fill a page and no paging loop is needed. Sorted newest-first for the same
-// pager reason as the other history actions.
+// Do maps GET /v1/fills of the window, newest first, up to the limit.
 func (s *futures_userTrades) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_UserTrades, err error) {
 	wallet, err := s.resolveWallet(ctx, opts...)
 	if err != nil {
 		return res, err
 	}
-
-	nonce, _, err := newNonce()
+	market := ""
+	if s.symbol != nil {
+		market = strings.TrimSpace(*s.symbol)
+	}
+	answ, err := readKatanaHistory(ctx, s.callAPI, "/v1/fills", utils.Params{"wallet": wallet}, market, s.startTime, s.endTime, historyLimit(s.limit, katanaHistoryDefaultLimit), true, fillTime, fillKey, opts...)
 	if err != nil {
 		return res, err
 	}
-
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/v1/fills",
-		SecType:  utils.SecTypeSigned,
-	}
-	r.SetParams(utils.Params{
-		"nonce":  nonce,
-		"wallet": wallet,
-	})
-	applyHistoryPaging(r, s.symbol, s.startTime, s.endTime, s.limit)
-
-	data, _, err := s.callAPI(ctx, r, opts...)
-	if err != nil {
-		return res, err
-	}
-
-	var answ []katanaFill
-	if err := json.Unmarshal(data, &answ); err != nil {
-		return res, err
-	}
-
-	out := s.convert.convertUserTrades(answ)
-
-	sortDescendingByTime(out, func(t entity.Futures_UserTrades) int64 { return t.Time })
-	return out, nil
+	return s.convert.convertUserTrades(answ), nil
 }

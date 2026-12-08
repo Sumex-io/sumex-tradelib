@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -51,9 +52,6 @@ func (s *futures_ordersHistory) Limit(limit int64) *futures_ordersHistory {
 // cannot reach: RealisedProfit/Fee/FeeAsset summed across the order's fills, and the override-aware
 // Leverage. Whether GET /v1/orders inlines its fills is undocumented (API_NOTES.md Gap 6), so
 // resolveMissingOrderFills backfills executed orders that arrive without them.
-//
-// Results are sorted newest-first: Katana's wire order is undocumented, but pagers page backward
-// assuming the LAST row is the OLDEST, which only holds if we sort explicitly.
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	wallet, err := s.resolveWallet(ctx, opts...)
 	if err != nil {
@@ -64,30 +62,13 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return res, err
 	}
 
-	nonce, _, err := newNonce()
+	marketFilter := ""
+	if s.symbol != nil {
+		marketFilter = strings.TrimSpace(*s.symbol)
+	}
+	answ, err := readKatanaHistory(ctx, s.callAPI, "/v1/orders", utils.Params{"wallet": wallet, "closed": "true"}, marketFilter, s.startTime, s.endTime, historyLimit(s.limit, katanaHistoryDefaultLimit), true,
+		func(o katanaOrder) int64 { return o.Time }, func(o katanaOrder) string { return o.OrderId }, opts...)
 	if err != nil {
-		return res, err
-	}
-
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/v1/orders",
-		SecType:  utils.SecTypeSigned,
-	}
-	r.SetParams(utils.Params{
-		"nonce":  nonce,
-		"wallet": wallet,
-		"closed": "true",
-	})
-	marketFilter := applyHistoryPaging(r, s.symbol, s.startTime, s.endTime, s.limit)
-
-	data, _, err := s.callAPI(ctx, r, opts...)
-	if err != nil {
-		return res, err
-	}
-
-	var answ []katanaOrder
-	if err := json.Unmarshal(data, &answ); err != nil {
 		return res, err
 	}
 
@@ -136,7 +117,6 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	}
 	unknown.log("order(s)")
 
-	sortDescendingByTime(out, func(o entity.Futures_OrdersHistory) int64 { return o.CreateTime })
 	return out, nil
 }
 
@@ -169,9 +149,18 @@ func resolveMissingOrderFills(
 	mkts map[string]Market,
 	opts ...utils.RequestOption,
 ) (map[string][]katanaFill, error) {
+	// an order's fills come after it was placed, so without a start the window opens at the oldest order
+	if start == nil {
+		for _, o := range needFills {
+			if o.Time > 0 && (start == nil || o.Time < *start) {
+				t := o.Time
+				start = &t
+			}
+		}
+	}
 	// Orders the bounded window misses are reconciled per order below, so its bound does not truncate the history.
 	windowCtx, _ := utils.WithTruncation(ctx)
-	windowFills, err := fetchFillsPaged(windowCtx, callAPI, wallet, market, start, end, opts...)
+	windowFills, err := readKatanaHistory(windowCtx, callAPI, "/v1/fills", utils.Params{"wallet": wallet}, market, start, end, 0, false, fillTime, fillKey, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -312,114 +301,90 @@ func aggregateFills(fills []katanaFill) (realisedProfit, fee, feeAsset string) {
 // GET /v1/fills ("Max results, 1-1,000").
 const katanaMaxPageLimit = 1000
 
-const katanaFillsPageCap = katanaMaxPageLimit
+var katanaHistoryPageLimit = katanaMaxPageLimit
 
-// maxFillsPagingPages caps one call at 10 x 1000 fills, so a deep or loosely-bounded window cannot
-// turn a single history request into an unbounded scan against the 10/s tier.
-const maxFillsPagingPages = 10
+const (
+	katanaHistoryDefaultLimit = 1000
+	katanaHistoryWindowMs     = int64(30 * 24 * time.Hour / time.Millisecond)
+	katanaHistoryMaxWindows   = 4
+)
 
-// fetchFillsPaged pages GET /v1/fills forward and returns every unique fill in the window. Two
-// documented properties of the endpoint shape this loop:
-//
-//   - `fromId` is an INCLUSIVE boundary, so the fill it names comes back on the next page — hence
-//     the `seen` set, without which that fill is double-counted.
-//   - the response carries NO ordering guarantee, so the next cursor is latestFillID (greatest
-//     `time` received), not the last array element. Off the array position, a non-ascending page
-//     would point `fromId` at an arbitrary row and every later page would repeat, not advance.
-//
-// Hitting the page bound is logged once: a caller silently receiving truncated history is worse
-// than a slower response that admits it.
-func fetchFillsPaged(
+func fillTime(f katanaFill) int64 { return f.Time }
+
+func fillKey(f katanaFill) string { return f.FillId }
+
+// readKatanaHistory reads every row of [start, end] up to limit (0: all), newest first. Katana's wire
+// order is undocumented, so a full page splits its window rather than move a cursor. A windowed read
+// covers at most the newest 4 windows of 30 days. Without a start
+// it reads the one page Katana answers, as before.
+func readKatanaHistory[T any](
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
-	wallet, market string,
+	endpoint string,
+	params utils.Params,
+	market string,
 	start, end *int64,
+	limit int,
+	windowed bool,
+	timeOf func(T) int64,
+	keyOf func(T) string,
 	opts ...utils.RequestOption,
-) ([]katanaFill, error) {
-	var all []katanaFill
-	seen := make(map[string]bool)
-	fromID := ""
-	truncated := true
-
-	for page := 0; page < maxFillsPagingPages; page++ {
+) ([]T, error) {
+	fetch := func(from, to *int64, n int) ([]T, error) {
 		nonce, _, err := newNonce()
 		if err != nil {
 			return nil, err
 		}
-
-		r := &utils.Request{
-			Method:   http.MethodGet,
-			Endpoint: "/v1/fills",
-			SecType:  utils.SecTypeSigned,
+		r := &utils.Request{Method: http.MethodGet, Endpoint: endpoint, SecType: utils.SecTypeSigned}
+		r.SetParam("nonce", nonce)
+		for k, v := range params {
+			r.SetParam(k, v)
 		}
-		r.SetParams(utils.Params{
-			"nonce":  nonce,
-			"wallet": wallet,
-		})
-		if market != "" {
-			r.SetParam("market", market)
-		}
-		if start != nil {
-			r.SetParam("start", strconv.FormatInt(*start, 10))
-		}
-		if end != nil {
-			r.SetParam("end", strconv.FormatInt(*end, 10))
-		}
-		if fromID != "" {
-			r.SetParam("fromId", fromID)
-		}
-		r.SetParam("limit", strconv.Itoa(katanaFillsPageCap))
-
+		pageLimit := int64(n)
+		applyHistoryPaging(r, &market, from, to, &pageLimit)
 		data, _, err := callAPI(ctx, r, opts...)
 		if err != nil {
 			return nil, err
 		}
-
-		var raw []katanaFill
-		if err := json.Unmarshal(data, &raw); err != nil {
+		var rows []T
+		if err := json.Unmarshal(data, &rows); err != nil {
 			return nil, err
 		}
-		if len(raw) == 0 {
-			truncated = false
-			break
-		}
-
-		for _, f := range raw {
-			if seen[f.FillId] {
-				continue
-			}
-			seen[f.FillId] = true
-			all = append(all, f)
-		}
-
-		if len(raw) < katanaFillsPageCap {
-			truncated = false
-			break
-		}
-		fromID = latestFillID(raw)
+		return rows, nil
 	}
 
-	if truncated {
-		utils.MarkTruncated(ctx)
-		log.Printf("katana: fetchFillsPaged hit the %d-page bound for wallet=%s market=%q before the [start,end] window was exhausted; results may be incomplete", maxFillsPagingPages, wallet, market)
-	}
-
-	return all, nil
-}
-
-// latestFillID returns the FillId of the fill with the greatest Time — fetchFillsPaged's cursor,
-// computed by time rather than array position because GET /v1/fills guarantees no wire order.
-func latestFillID(fills []katanaFill) string {
-	if len(fills) == 0 {
-		return ""
-	}
-	latest := fills[0]
-	for _, f := range fills[1:] {
-		if f.Time > latest.Time {
-			latest = f
+	if start == nil {
+		rows, err := fetch(nil, end, katanaHistoryPageLimit)
+		if err != nil {
+			return nil, err
 		}
+		sortDescendingByTime(rows, timeOf)
+		if limit > 0 && len(rows) > limit {
+			utils.MarkTruncated(ctx)
+			rows = rows[:limit]
+		}
+		return rows, nil
 	}
-	return latest.FillId
+	stop := time.Now().UnixMilli()
+	if end != nil {
+		stop = *end
+	}
+	read := utils.HistoryRead[T]{
+		Start:     *start,
+		End:       stop,
+		Limit:     limit,
+		PageLimit: katanaHistoryPageLimit,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    timeOf,
+		KeyOf:     keyOf,
+		Fetch: func(from, to int64, n int) ([]T, error) {
+			return fetch(&from, &to, n)
+		},
+	}
+	if windowed {
+		read.Window, read.MaxWindows = katanaHistoryWindowMs, katanaHistoryMaxWindows
+	}
+	return utils.ReadHistory(ctx, read)
 }
 
 // clampLimit renders a caller-supplied Limit as a `limit` query value clamped to Katana's
@@ -438,23 +403,16 @@ func clampLimit(limit *int64) string {
 	return strconv.FormatInt(n, 10)
 }
 
-// resolvedLimit is clampLimit's counterpart for fetchClosingFills, which needs a concrete number up
-// front to know when it has collected enough closing rows rather than a query-string value.
-func resolvedLimit(limit *int64, def int) int {
+// historyLimit is the rows a history read returns: the caller's limit, or def without one.
+func historyLimit(limit *int64, def int) int {
 	if limit == nil || *limit <= 0 {
 		return def
 	}
-	n := *limit
-	if n > katanaMaxPageLimit {
-		n = katanaMaxPageLimit
-	}
-	return int(n)
+	return int(*limit)
 }
 
-// applyHistoryPaging sets the market/start/end/limit params shared by ordersHistory and userTrades,
-// and returns the resolved market filter for callers that also need it outside the query string.
-// Page and Cursor have no Katana counterpart on these endpoints and are left unset rather than
-// invented. positionsHistory pages via fetchClosingFills instead.
+// applyHistoryPaging sets the market/start/end/limit params of one history page and returns the
+// resolved market filter. Page and Cursor have no Katana counterpart on these endpoints.
 func applyHistoryPaging(r *utils.Request, symbol *string, start, end, limit *int64) string {
 	marketFilter := ""
 	if symbol != nil && strings.TrimSpace(*symbol) != "" {
@@ -473,10 +431,8 @@ func applyHistoryPaging(r *utils.Request, symbol *string, start, end, limit *int
 	return marketFilter
 }
 
-// sortDescendingByTime stable-sorts items newest-first. Katana's wire order for the history
-// endpoints is undocumented, while pagers page backward by setting the next request's `end` from
-// the current page's LAST row — correct only if that row is genuinely the oldest. Stable so rows
-// sharing a timestamp keep a deterministic order across calls.
+// sortDescendingByTime stable-sorts items newest-first; Katana's wire order is undocumented. Stable so
+// rows sharing a timestamp keep a deterministic order across calls.
 func sortDescendingByTime[T any](items []T, timeOf func(T) int64) {
 	sort.SliceStable(items, func(i, j int) bool {
 		return timeOf(items[i]) > timeOf(items[j])

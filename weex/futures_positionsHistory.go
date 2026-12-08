@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -12,9 +13,9 @@ import (
 )
 
 const (
-	weexUserTradesPageLimit = 100
+	weexUserTradesPageLimit = weexHistoryPageLimit
 	weexUserTradesMaxPages  = 20
-	weexUserTradesWindowMs  = int64(7 * 24 * time.Hour / time.Millisecond)
+	weexUserTradesWindowMs  = weexHistoryWindowMs
 	weexIncomeMaxRangeMs    = int64(100 * 24 * time.Hour / time.Millisecond)
 	weexLiquidationMatchMs  = int64(time.Minute / time.Millisecond)
 	// How far before the requested range the replay may reach for the opening fills of positions closed inside it.
@@ -31,7 +32,6 @@ type futures_positionsHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 	orderID   *string
 }
 
@@ -55,17 +55,12 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-func (s *futures_positionsHistory) Page(page int64) *futures_positionsHistory {
-	s.page = &page
-	return s
-}
-
 func (s *futures_positionsHistory) OrderID(orderID string) *futures_positionsHistory {
 	s.orderID = &orderID
 	return s
 }
 
-// WeEx serves no positions history endpoint, so positions are replayed from the account fills.
+// WeEx serves no positions history endpoint, so positions are replayed from every fill of [start, end], newest closed first.
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
 	end := time.Now().UnixMilli()
 	if s.endTime != nil && *s.endTime > 0 {
@@ -100,22 +95,7 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 		return out[i].PositionID > out[j].PositionID
 	})
 
-	if s.limit != nil && *s.limit > 0 {
-		page := int64(1)
-		if s.page != nil && *s.page > 0 {
-			page = *s.page
-		}
-
-		from := (page - 1) * *s.limit
-		if from >= int64(len(out)) {
-			return []entity.Futures_PositionsHistory{}, nil
-		}
-		to := from + *s.limit
-		if to > int64(len(out)) {
-			to = int64(len(out))
-		}
-		out = out[from:to]
-	}
+	out = cutWeexHistory(ctx, out, weexHistoryLimit(s.limit))
 
 	s.markLiquidations(ctx, out, start, end, opts...)
 
@@ -179,6 +159,8 @@ type futures_income_Response struct {
 // fetchOpeningFills prepends older 7-day windows until every position closed inside the range has its opening fills,
 // so it gets an open time and an entry; positions opened before the lookback keep CreateTime 0.
 func (s *futures_positionsHistory) fetchOpeningFills(ctx context.Context, fills []entity.Futures_UserTrades, start int64, opts ...utils.RequestOption) ([]entity.Futures_UserTrades, error) {
+	// fills left unread before the range cost an open time, not a row of the answer
+	ctx, _ = utils.WithTruncation(ctx)
 	floor := start - weexOpenLookbackMs
 	if oldest := time.Now().UnixMilli() - weexUserTradesMaxAgeMs; floor < oldest {
 		floor = oldest
@@ -224,58 +206,27 @@ func unopenedPositionSymbols(positions []entity.Futures_PositionsHistory, start 
 	return symbols
 }
 
-// fetchFills walks the range in the 7-day windows /capi/v3/userTrades accepts; symbol overrides the request's own.
+// fetchFills reads every fill of [start, end] in the 7-day windows /capi/v3/userTrades accepts; symbol overrides the request's own.
 func (s *futures_positionsHistory) fetchFills(ctx context.Context, start, end int64, symbol *string, opts ...utils.RequestOption) ([]entity.Futures_UserTrades, error) {
 	if symbol == nil {
 		symbol = s.symbol
 	}
-
-	var fills []entity.Futures_UserTrades
-	seen := make(map[string]struct{})
-
-	for windowEnd := end; windowEnd >= start; windowEnd -= weexUserTradesWindowMs {
-		lo, hi := windowEnd-weexUserTradesWindowMs+1, windowEnd
-		if lo < start {
-			lo = start
-		}
-
-		for page := 0; page < weexUserTradesMaxPages && lo <= hi; page++ {
-			req := (&futures_userTrades{callAPI: s.callAPI, convert: s.convert}).StartTime(lo).EndTime(hi).Limit(weexUserTradesPageLimit)
-			if symbol != nil && *symbol != "" {
-				req.Symbol(*symbol)
-			}
-
-			trades, err := req.Do(ctx, opts...)
-			if err != nil {
-				return nil, err
-			}
-
-			for _, trade := range trades {
-				if _, ok := seen[trade.TradeID]; ok {
-					continue
-				}
-				seen[trade.TradeID] = struct{}{}
-				fills = append(fills, trade)
-			}
-
-			if len(trades) < weexUserTradesPageLimit {
-				break
-			}
-
-			// The docs leave the sort order open, so narrow the range from whichever end was served.
-			first, last := trades[0].Time, trades[len(trades)-1].Time
-			switch {
-			case first > last:
-				hi = last
-			case first < last:
-				lo = last
-			case first == hi:
-				hi = first - 1
-			default:
-				lo = first + 1
-			}
-		}
+	windows := (end - start + weexUserTradesWindowMs) / weexUserTradesWindowMs
+	fills, err := utils.ReadHistory(ctx, utils.HistoryRead[futures_userTrade]{
+		Start:       start,
+		End:         end,
+		Window:      weexUserTradesWindowMs,
+		PageLimit:   weexUserTradesPageLimit,
+		Order:       utils.PageNewestFirst,
+		MaxRequests: int(windows) * weexUserTradesMaxPages,
+		TimeOf:      func(f futures_userTrade) int64 { return f.Time },
+		KeyOf:       func(f futures_userTrade) string { return strconv.FormatInt(f.ID, 10) },
+		Fetch: func(from, to int64, limit int) ([]futures_userTrade, error) {
+			return fetchWeexFills(ctx, s.callAPI, symbol, nil, &from, &to, limit, opts...)
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	return fills, nil
+	return s.convert.convertUserTrades(fills), nil
 }

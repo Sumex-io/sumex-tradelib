@@ -72,7 +72,44 @@ func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
 	return s
 }
 
+// Do reads GET /v5/order/history in 7-day windows newest first, paging each window by moving its end back.
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
+	var rows []futures_ordersHistory_Row
+	if s.startTime == nil || (s.cursor != nil && *s.cursor != "") || s.orderID != nil {
+		rows, err = s.fetch(ctx, s.startTime, s.endTime, s.limit, s.cursor, opts...)
+	} else {
+		end := time.Now().UnixMilli()
+		if s.endTime != nil {
+			end = *s.endTime
+		}
+		rows, err = utils.ReadHistory(ctx, utils.HistoryRead[futures_ordersHistory_Row]{
+			Start:      *s.startTime,
+			End:        end,
+			Limit:      historyLimit(s.limit),
+			Window:     historyWindowMs,
+			MaxWindows: historyMaxWindows,
+			PageLimit:  ordersHistoryPageLimit,
+			Order:      utils.PageNewestFirst,
+			TimeOf:     func(r futures_ordersHistory_Row) int64 { return utils.StringToInt64(r.CreatedTime) },
+			KeyOf:      func(r futures_ordersHistory_Row) string { return r.OrderId },
+			Fetch: func(from, to int64, limit int) ([]futures_ordersHistory_Row, error) {
+				pageLimit := int64(limit)
+				return s.fetch(ctx, &from, &to, &pageLimit, nil, opts...)
+			},
+		})
+	}
+	if err != nil {
+		return res, err
+	}
+
+	res = s.convert.convertOrdersHistory(futures_ordersHistory_Response{List: rows})
+	if !s.brief {
+		s.attachLeverage(ctx, res, opts...)
+	}
+	return res, nil
+}
+
+func (s *futures_ordersHistory) fetch(ctx context.Context, startTime, endTime, limit *int64, cursor *string, opts ...utils.RequestOption) ([]futures_ordersHistory_Row, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/v5/order/history",
@@ -87,21 +124,18 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	if s.category != nil {
 		m["category"] = *s.category
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if limit != nil && *limit > 0 {
+		m["limit"] = *limit
 	}
-
-	if s.cursor != nil && *s.cursor != "" {
-		m["cursor"] = *s.cursor
+	if cursor != nil && *cursor != "" {
+		m["cursor"] = *cursor
 	}
-
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
+	if startTime != nil {
+		m["startTime"] = *startTime
 	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if endTime != nil {
+		m["endTime"] = *endTime
 	}
-
 	if s.orderID != nil {
 		m["orderId"] = *s.orderID
 	}
@@ -110,55 +144,63 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ struct {
 		Result futures_ordersHistory_Response `json:"result"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	res = s.convert.convertOrdersHistory(answ.Result)
-	if !s.brief {
-		s.attachLeverage(ctx, res, opts...)
-	}
-	return res, nil
+	return answ.Result.List, nil
 }
 
 type futures_ordersHistory_Response struct {
-	List []struct {
-		Symbol         string            `json:"symbol"`
-		OrderId        string            `json:"orderId"`
-		OrderLinkId    string            `json:"orderLinkId"`
-		StopOrderType  string            `json:"stopOrderType"`
-		CreateType     string            `json:"createType"`
-		Side           string            `json:"side"`
-		PositionIdx    int64             `json:"positionIdx"`
-		Qty            string            `json:"qty"`
-		CumExecQty     string            `json:"cumExecQty"`
-		Price          string            `json:"price"`
-		TriggerPrice   string            `json:"triggerPrice"`
-		AvgPrice       string            `json:"avgPrice"`
-		CumExecFee     string            `json:"cumExecFee"`
-		CumFeeDetail   map[string]string `json:"cumFeeDetail"`
-		OrderType      string            `json:"orderType"`
-		OrderStatus    string            `json:"orderStatus"`
-		ReduceOnly     bool              `json:"reduceOnly"`
-		CloseOnTrigger bool              `json:"closeOnTrigger"`
-		CreatedTime    string            `json:"createdTime"`
-		UpdatedTime    string            `json:"updatedTime"`
-	} `json:"list"`
-	NextPageCursor string `json:"nextPageCursor"`
+	List           []futures_ordersHistory_Row `json:"list"`
+	NextPageCursor string                      `json:"nextPageCursor"`
+}
+
+type futures_ordersHistory_Row struct {
+	Symbol         string            `json:"symbol"`
+	OrderId        string            `json:"orderId"`
+	OrderLinkId    string            `json:"orderLinkId"`
+	StopOrderType  string            `json:"stopOrderType"`
+	CreateType     string            `json:"createType"`
+	Side           string            `json:"side"`
+	PositionIdx    int64             `json:"positionIdx"`
+	Qty            string            `json:"qty"`
+	CumExecQty     string            `json:"cumExecQty"`
+	Price          string            `json:"price"`
+	TriggerPrice   string            `json:"triggerPrice"`
+	AvgPrice       string            `json:"avgPrice"`
+	CumExecFee     string            `json:"cumExecFee"`
+	CumFeeDetail   map[string]string `json:"cumFeeDetail"`
+	OrderType      string            `json:"orderType"`
+	OrderStatus    string            `json:"orderStatus"`
+	ReduceOnly     bool              `json:"reduceOnly"`
+	CloseOnTrigger bool              `json:"closeOnTrigger"`
+	CreatedTime    string            `json:"createdTime"`
+	UpdatedTime    string            `json:"updatedTime"`
 }
 
 const (
 	closedPnlWindow      = 7 * 24 * time.Hour
 	closedPnlMaxRequests = 5
+
+	historyWindowMs        = int64(7 * 24 * time.Hour / time.Millisecond)
+	historyMaxWindows      = 5
+	historyMaxLimit        = 1000
+	ordersHistoryPageLimit = 50
+	closedPnlPageLimit     = 100
 )
+
+func historyLimit(limit *int64) int {
+	if limit == nil || *limit <= 0 {
+		return historyMaxLimit
+	}
+	return int(*limit)
+}
 
 // Order history carries no leverage; closing orders take the position leverage from their closed-pnl record.
 func (s *futures_ordersHistory) attachLeverage(ctx context.Context, orders []entity.Futures_OrdersHistory, opts ...utils.RequestOption) {

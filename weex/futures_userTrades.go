@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
+	"strconv"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -45,43 +47,57 @@ func (s *futures_userTrades) Limit(limit int64) *futures_userTrades {
 	return s
 }
 
+// Do reads the fills of [start, end] newest first, the order the venue serves them in.
 func (s *futures_userTrades) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_UserTrades, err error) {
+	fills, err := readWeexHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_userTrade]{
+		Limit:     weexHistoryLimit(s.limit),
+		PageLimit: weexUserTradesPageLimit,
+		Order:     utils.PageNewestFirst,
+		TimeOf:    func(f futures_userTrade) int64 { return f.Time },
+		KeyOf:     func(f futures_userTrade) string { return strconv.FormatInt(f.ID, 10) },
+	}, func(from, to *int64, limit int) ([]futures_userTrade, error) {
+		return fetchWeexFills(ctx, s.callAPI, s.symbol, s.orderID, from, to, limit, opts...)
+	})
+	if err != nil {
+		return res, err
+	}
+	out := s.convert.convertUserTrades(fills)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time > out[j].Time })
+	return cutWeexHistory(ctx, out, weexHistoryLimit(s.limit)), nil
+}
+
+func fetchWeexFills(ctx context.Context, callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) ([]byte, *http.Header, error), symbol, orderID *string, from, to *int64, limit int, opts ...utils.RequestOption) ([]futures_userTrade, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/capi/v3/userTrades",
 		SecType:  utils.SecTypeSigned,
 	}
 
-	m := utils.Params{}
-	if s.symbol != nil && *s.symbol != "" {
-		m["symbol"] = *s.symbol
+	m := utils.Params{"limit": limit}
+	if symbol != nil && *symbol != "" {
+		m["symbol"] = *symbol
 	}
-	if s.orderID != nil && *s.orderID != "" {
-		m["orderId"] = *s.orderID
+	if orderID != nil && *orderID != "" {
+		m["orderId"] = *orderID
 	}
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
+	if from != nil {
+		m["startTime"] = *from
 	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if to != nil {
+		m["endTime"] = *to
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
-	}
-
 	r.SetParams(m)
 
-	data, _, err := s.callAPI(ctx, r, opts...)
+	data, _, err := callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ []futures_userTrade
 	if err := json.Unmarshal(data, &answ); err != nil {
-		return res, err
+		return nil, err
 	}
-
-	return s.convert.convertUserTrades(answ), nil
+	return answ, nil
 }
 
 type futures_userTrade struct {

@@ -22,7 +22,6 @@ type spot_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 }
 
 func (s *spot_ordersHistory) Symbol(symbol string) *spot_ordersHistory {
@@ -42,11 +41,6 @@ func (s *spot_ordersHistory) EndTime(endTime int64) *spot_ordersHistory {
 
 func (s *spot_ordersHistory) Limit(limit int64) *spot_ordersHistory {
 	s.limit = &limit
-	return s
-}
-
-func (s *spot_ordersHistory) Page(page int64) *spot_ordersHistory {
-	s.page = &page
 	return s
 }
 
@@ -75,6 +69,7 @@ func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption
 	if err := json.Unmarshal(data, &answ); err != nil {
 		return nil, err
 	}
+	markHLHistoricalOrdersOutOfReach(ctx, answ, s.startTime)
 
 	fills, err := requestHyperliquidUserFills(ctx, hyperliquidUserTradesParams{
 		callAPI:   s.callAPI,
@@ -126,25 +121,26 @@ func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption
 		return out[i].UpdateTime > out[j].UpdateTime
 	})
 
-	if s.limit != nil && *s.limit > 0 {
-		page := int64(1)
-		if s.page != nil && *s.page > 0 {
-			page = *s.page
-		}
+	return cutHLHistory(ctx, out, s.limit), nil
+}
 
-		limit := *s.limit
-		start := (page - 1) * limit
-		if start >= int64(len(out)) {
-			return []entity.Spot_OrdersHistory{}, nil
-		}
-		end := start + limit
-		if end > int64(len(out)) {
-			end = int64(len(out))
-		}
-		out = out[start:end]
+// hlHistoricalOrdersAvailable is how many of the latest orders historicalOrders returns; it takes no window.
+const hlHistoricalOrdersAvailable = 2000
+
+// A full answer whose oldest order is still inside the window leaves the window's older orders out of reach.
+func markHLHistoricalOrdersOutOfReach(ctx context.Context, orders []hlHistoricalOrder, start *int64) {
+	if len(orders) < hlHistoricalOrdersAvailable {
+		return
 	}
-
-	return out, nil
+	oldest := int64(0)
+	for _, o := range orders {
+		if t := o.Order.Timestamp; t > 0 && (oldest == 0 || t < oldest) {
+			oldest = t
+		}
+	}
+	if start == nil || oldest > *start {
+		utils.MarkTruncated(ctx)
+	}
 }
 
 type hlHistoricalOrder struct {

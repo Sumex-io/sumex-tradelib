@@ -17,7 +17,6 @@ type futures_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -40,52 +39,65 @@ func (s *futures_ordersHistory) Limit(limit int64) *futures_ordersHistory {
 	return s
 }
 
-func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
-	s.page = &page
-	return s
+// Do reads every order of [startTime, endTime] ms up to limit, newest first, in 7-day windows (5 at most); allOrders
+// serves a window oldest first in pages of up to 1000, so each window is read to its end. Without startTime it is one page.
+func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) ([]entity.Futures_OrdersHistory, error) {
+	if s.startTime == nil || *s.startTime <= 0 {
+		limit := 0
+		if s.limit != nil {
+			limit = int(*s.limit)
+		}
+		return s.fetch(ctx, s.startTime, s.endTime, limit, opts...)
+	}
+	return utils.ReadHistory(ctx, utils.HistoryRead[entity.Futures_OrdersHistory]{
+		Start:      *s.startTime,
+		End:        bingxHistoryEnd(s.endTime),
+		Limit:      bingxHistoryLimit(s.limit),
+		Window:     bingxHistoryWindowMs,
+		MaxWindows: bingxHistoryMaxWindows,
+		PageLimit:  bingxFuturesOrdersPageLimit,
+		Order:      utils.PageOldestFirst,
+		TimeOf:     func(o entity.Futures_OrdersHistory) int64 { return o.CreateTime },
+		KeyOf:      func(o entity.Futures_OrdersHistory) string { return o.OrderID },
+		Fetch: func(from, to int64, limit int) ([]entity.Futures_OrdersHistory, error) {
+			return s.fetch(ctx, &from, &to, limit, opts...)
+		},
+	})
 }
 
-func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
+func (s *futures_ordersHistory) fetch(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]entity.Futures_OrdersHistory, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/openApi/swap/v2/trade/allOrders",
 		SecType:  utils.SecTypeSigned,
 	}
-
 	m := utils.Params{}
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if limit > 0 {
+		m["limit"] = limit
 	}
-
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
+	if from != nil {
+		m["startTime"] = *from
 	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if to != nil {
+		m["endTime"] = *to
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
-	// log.Println("=029fc1=", string(data))
-
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-
 	var answ struct {
 		Result struct {
 			Orders []futures_ordersHistory_Response `json:"orders"`
 		} `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
 	return s.convert.convertOrdersHistory(answ.Result.Orders), nil
 }
 

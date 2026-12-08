@@ -18,7 +18,6 @@ type futures_positionsHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 	settle    *string
 }
 
@@ -42,58 +41,75 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-func (s *futures_positionsHistory) Page(page int64) *futures_positionsHistory {
-	s.page = &page
-	return s
+// Do reads every closed position of [startTime, endTime] ms (filtered and served newest first by its close time) up to
+// limit, as one range in pages of 1000, bounds sent in seconds; without startTime it is one page.
+func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) ([]entity.Futures_PositionsHistory, error) {
+	if s.settle == nil {
+		settle := "usdt"
+		s.settle = &settle
+	}
+	limit := 0
+	if s.limit != nil {
+		limit = int(*s.limit)
+	}
+	if s.startTime == nil || *s.startTime <= 0 {
+		var from, to *int64
+		if s.startTime != nil {
+			sec := gateioSeconds(*s.startTime)
+			from = &sec
+		}
+		if s.endTime != nil {
+			sec := gateioSeconds(*s.endTime)
+			to = &sec
+		}
+		return s.fetch(ctx, from, to, limit, opts...)
+	}
+	return utils.ReadHistory(ctx, utils.HistoryRead[entity.Futures_PositionsHistory]{
+		Start:     *s.startTime,
+		End:       gateioHistoryEnd(s.endTime),
+		Limit:     gateioHistoryLimit(limit),
+		PageLimit: gateioHistoryPageSize,
+		Order:     utils.PageNewestFirst,
+		Unit:      gateioHistoryUnitMs,
+		TimeOf:    func(p entity.Futures_PositionsHistory) int64 { return p.UpdateTime },
+		KeyOf:     gateioPositionKey,
+		Fetch: func(from, to int64, limit int) ([]entity.Futures_PositionsHistory, error) {
+			fromSec, toSec := gateioSeconds(from), gateioSeconds(to)
+			return s.fetch(ctx, &fromSec, &toSec, limit, opts...)
+		},
+	})
 }
 
-func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
+// fetch takes bounds in seconds.
+func (s *futures_positionsHistory) fetch(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]entity.Futures_PositionsHistory, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
-		Endpoint: "/api/v4/futures/{settle}/position_close",
+		Endpoint: strings.Replace("/api/v4/futures/{settle}/position_close", "{settle}", *s.settle, 1),
 		SecType:  utils.SecTypeSigned,
 	}
-
-	settleDefault := "usdt"
-
-	if s.settle == nil {
-		s.settle = &settleDefault
-	}
-
-	r.Endpoint = strings.Replace(r.Endpoint, "{settle}", *s.settle, 1)
-
-	multOff := int64(0)
 	m := utils.Params{}
 	if s.symbol != nil {
 		m["contract"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
-		multOff = *s.limit
+	if limit > 0 {
+		m["limit"] = limit
 	}
-	if s.page != nil && *s.page > 0 {
-		m["offset"] = (*s.page - 1) * multOff
+	if from != nil {
+		m["from"] = *from
 	}
-	if s.startTime != nil {
-		m["from"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["to"] = *s.endTime
+	if to != nil {
+		m["to"] = *to
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-
 	answ := []futures_PositionsHistory_Response{}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
 	return s.convert.convertPositionsHistory(answ), nil
 }
 

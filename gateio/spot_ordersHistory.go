@@ -17,7 +17,6 @@ type spot_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 }
 
 func (s *spot_ordersHistory) Symbol(symbol string) *spot_ordersHistory {
@@ -40,47 +39,73 @@ func (s *spot_ordersHistory) Limit(limit int64) *spot_ordersHistory {
 	return s
 }
 
-func (s *spot_ordersHistory) Page(page int64) *spot_ordersHistory {
-	s.page = &page
-	return s
+// Do reads every finished order of [startTime, endTime] ms up to limit, newest first, in 30-day windows (4 at most) of
+// newest-first pages of 1000, bounds sent in seconds; without startTime it is one page, as the venue serves it.
+func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) ([]entity.Spot_OrdersHistory, error) {
+	limit := 0
+	if s.limit != nil {
+		limit = int(*s.limit)
+	}
+	if s.startTime == nil || *s.startTime <= 0 {
+		var from, to *int64
+		if s.startTime != nil {
+			sec := gateioSeconds(*s.startTime)
+			from = &sec
+		}
+		if s.endTime != nil {
+			sec := gateioSeconds(*s.endTime)
+			to = &sec
+		}
+		return s.fetch(ctx, from, to, limit, opts...)
+	}
+	return utils.ReadHistory(ctx, utils.HistoryRead[entity.Spot_OrdersHistory]{
+		Start:      *s.startTime,
+		End:        gateioHistoryEnd(s.endTime),
+		Limit:      gateioHistoryLimit(limit),
+		Window:     gateioHistoryWindowMs,
+		MaxWindows: gateioHistoryMaxWindows,
+		PageLimit:  gateioHistoryPageSize,
+		Order:      utils.PageNewestFirst,
+		Unit:       gateioHistoryUnitMs,
+		TimeOf:     func(o entity.Spot_OrdersHistory) int64 { return o.CreateTime },
+		KeyOf:      func(o entity.Spot_OrdersHistory) string { return o.OrderID },
+		Fetch: func(from, to int64, limit int) ([]entity.Spot_OrdersHistory, error) {
+			fromSec, toSec := gateioSeconds(from), gateioSeconds(to)
+			return s.fetch(ctx, &fromSec, &toSec, limit, opts...)
+		},
+	})
 }
 
-func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Spot_OrdersHistory, err error) {
+// fetch takes bounds in seconds.
+func (s *spot_ordersHistory) fetch(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]entity.Spot_OrdersHistory, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v4/spot/orders",
 		SecType:  utils.SecTypeSigned,
 	}
-
 	m := utils.Params{"status": "finished"}
-
 	if s.symbol != nil {
 		m["currency_pair"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if limit > 0 {
+		m["limit"] = limit
 	}
-	if s.page != nil && *s.page > 0 {
-		m["page"] = *s.page
+	if from != nil {
+		m["from"] = *from
 	}
-	if s.startTime != nil {
-		m["from"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["to"] = *s.endTime
+	if to != nil {
+		m["to"] = *to
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 	answ := []spot_ordersHistory_Response{}
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
 	return s.convert.convertOrdersHistory(answ), nil
 }
 

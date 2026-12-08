@@ -46,49 +46,57 @@ func (s *spot_ordersHistory) Page(page int64) *spot_ordersHistory {
 }
 
 func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Spot_OrdersHistory, err error) {
+	start, end := historySpan(s.startTime, s.endTime)
+	rows, err := utils.ReadHistory(ctx, utils.HistoryRead[spot_ordersHistory_Response]{
+		Start:     capOrdersStart(ctx, start, end),
+		End:       end,
+		Limit:     historyLimit(s.limit),
+		PageLimit: ordersHistoryMaxLimit,
+		Order:     utils.PageNewestFirst,
+		TimeOf:    func(o spot_ordersHistory_Response) int64 { return utils.StringToInt64(o.CTime) },
+		KeyOf:     func(o spot_ordersHistory_Response) string { return o.OrdId },
+		Fetch: func(from, to int64, limit int) ([]spot_ordersHistory_Response, error) {
+			return s.fetchPage(ctx, from, to, limit, opts...)
+		},
+	})
+	if err != nil {
+		return res, err
+	}
+	return s.convert.convertOrdersHistory(rows), nil
+}
+
+// fetchPage reads filled orders by cTime, begin and end in ms, newest first.
+func (s *spot_ordersHistory) fetchPage(ctx context.Context, from, to int64, limit int, opts ...utils.RequestOption) ([]spot_ordersHistory_Response, error) {
+	m := utils.Params{
+		"instType": "SPOT",
+		"state":    "filled",
+		"limit":    limit,
+		"end":      to,
+	}
+	if s.symbol != nil {
+		m["instId"] = *s.symbol
+	}
+	if from > 0 {
+		m["begin"] = from
+	}
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v5/trade/orders-history",
 		SecType:  utils.SecTypeSigned,
 	}
-
-	m := utils.Params{
-		"instType": "SPOT",
-		"state":    "filled",
-	}
-
-	if s.symbol != nil {
-		m["instId"] = *s.symbol
-	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
-	}
-	if s.page != nil && *s.page > 0 {
-		m["page"] = *s.page
-	}
-	if s.startTime != nil {
-		m["begin"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["end"] = *s.endTime
-	}
-
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 	var answ struct {
 		Result []spot_ordersHistory_Response `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	return s.convert.convertOrdersHistory(answ.Result), nil
+	return answ.Result, nil
 }
 
 type spot_ordersHistory_Response struct {

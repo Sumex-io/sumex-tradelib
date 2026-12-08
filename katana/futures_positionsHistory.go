@@ -41,7 +41,7 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-// Do builds positions history from closing fills, filtered after Katana's limit, so the whole window is paged for the newest ones
+// Do builds positions history from closing fills, filtered after Katana's limit, so the whole window is read for the newest ones
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
 	wallet, err := s.resolveWallet(ctx, opts...)
 	if err != nil {
@@ -56,7 +56,7 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 	if s.symbol != nil && strings.TrimSpace(*s.symbol) != "" {
 		marketFilter = strings.TrimSpace(*s.symbol)
 	}
-	target := resolvedLimit(s.limit, 50)
+	target := historyLimit(s.limit, katanaHistoryDefaultLimit)
 
 	closing, err := fetchClosingFills(ctx, s.callAPI, wallet, marketFilter, s.startTime, s.endTime, target, opts...)
 	if err != nil {
@@ -68,9 +68,8 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 	return s.convert.convertPositionsHistory(closing, mkts, overrides), nil
 }
 
-// fetchClosingFills collects every closing fill in the window, sorts newest-first, and only THEN
-// trims to target. The order matters: fills arrive window-first, not recency-first, so trimming
-// before sorting would keep the OLDEST target matches and merely re-sort an already-wrong subset.
+// fetchClosingFills collects every closing fill in the window, newest first, and only then trims to
+// target: a flip's closed part needs the fills before it, and most fills close nothing.
 func fetchClosingFills(
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
@@ -79,7 +78,7 @@ func fetchClosingFills(
 	target int,
 	opts ...utils.RequestOption,
 ) ([]katanaFill, error) {
-	all, err := fetchFillsPaged(ctx, callAPI, wallet, market, start, end, opts...)
+	all, err := readKatanaHistory(ctx, callAPI, "/v1/fills", utils.Params{"wallet": wallet}, market, start, end, 0, false, fillTime, fillKey, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +93,7 @@ func fetchClosingFills(
 
 	sortDescendingByTime(closing, func(f katanaFill) int64 { return f.Time })
 	if len(closing) > target {
+		utils.MarkTruncated(ctx)
 		closing = closing[:target]
 	}
 	return closing, nil

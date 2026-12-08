@@ -17,7 +17,6 @@ type spot_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 }
 
 func (s *spot_ordersHistory) Symbol(symbol string) *spot_ordersHistory {
@@ -40,51 +39,63 @@ func (s *spot_ordersHistory) Limit(limit int64) *spot_ordersHistory {
 	return s
 }
 
-func (s *spot_ordersHistory) Page(page int64) *spot_ordersHistory {
-	s.page = &page
-	return s
+// Do reads every FILLED order of [startTime, endTime] ms up to limit, newest first, in 7-day windows (5 at most) of
+// newest-first pages of 100; without startTime it is one page, as the venue serves it.
+func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) ([]entity.Spot_OrdersHistory, error) {
+	if s.startTime == nil || *s.startTime <= 0 {
+		limit := 0
+		if s.limit != nil {
+			limit = int(*s.limit)
+		}
+		return s.fetch(ctx, s.startTime, s.endTime, limit, opts...)
+	}
+	return utils.ReadHistory(ctx, utils.HistoryRead[entity.Spot_OrdersHistory]{
+		Start:      *s.startTime,
+		End:        bingxHistoryEnd(s.endTime),
+		Limit:      bingxHistoryLimit(s.limit),
+		Window:     bingxHistoryWindowMs,
+		MaxWindows: bingxHistoryMaxWindows,
+		PageLimit:  bingxSpotOrdersPageLimit,
+		Order:      utils.PageNewestFirst,
+		TimeOf:     func(o entity.Spot_OrdersHistory) int64 { return o.CreateTime },
+		KeyOf:      func(o entity.Spot_OrdersHistory) string { return o.OrderID },
+		Fetch: func(from, to int64, limit int) ([]entity.Spot_OrdersHistory, error) {
+			return s.fetch(ctx, &from, &to, limit, opts...)
+		},
+	})
 }
 
-func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Spot_OrdersHistory, err error) {
+func (s *spot_ordersHistory) fetch(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]entity.Spot_OrdersHistory, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/openApi/spot/v1/trade/historyOrders",
 		SecType:  utils.SecTypeSigned,
 	}
-
 	m := utils.Params{"status": "FILLED"}
-
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["pageSize"] = *s.limit
+	if limit > 0 {
+		m["pageSize"] = limit
 	}
-	if s.page != nil && *s.page > 0 {
-		m["pageIndex"] = *s.page
+	if from != nil {
+		m["startTime"] = *from
 	}
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if to != nil {
+		m["endTime"] = *to
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-
 	var answ struct {
 		Result spot_ordersHistory_Response `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
 	return s.convert.convertOrdersHistory(answ.Result), nil
 }
 

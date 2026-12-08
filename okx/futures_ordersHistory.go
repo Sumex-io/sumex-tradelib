@@ -68,10 +68,6 @@ func (s *futures_ordersHistory) WithoutTriggers(without bool) *futures_ordersHis
 // orders-history keeps 7 days by cTime, less an hour of margin; the older part of the window is read from the archive
 const recentOrdersHistoryMs = int64(7*24-1) * 60 * 60 * 1000
 
-const ordersHistoryMaxLimit = 100
-
-var historyMaxPages = 20
-
 // Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
 func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
 	s.brief = brief
@@ -79,37 +75,38 @@ func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
 }
 
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
-	// -----------------------------------------
-	// 1) Обычная история filled orders
-	// -----------------------------------------
-	pageLimit := int64(ordersHistoryMaxLimit)
-	if s.limit != nil && *s.limit > 0 && *s.limit < pageLimit {
-		pageLimit = *s.limit
-	}
+	limit := historyLimit(s.limit)
+	start, end := historySpan(s.startTime, s.endTime)
+	start = capOrdersStart(ctx, start, end)
+	requests := historyBudget(limit)
 	recentFrom := time.Now().UnixMilli() - recentOrdersHistoryMs
 
 	var filled []futures_ordersHistory_Response
-	if s.endTime == nil || *s.endTime >= recentFrom {
-		begin := s.startTime
-		if begin != nil && *begin < recentFrom {
-			begin = &recentFrom
+	if end >= recentFrom {
+		from := start
+		if from > 0 && from < recentFrom {
+			from = recentFrom
 		}
-		if filled, err = s.fetchFilled(ctx, "/api/v5/trade/orders-history", begin, s.endTime, pageLimit, opts...); err != nil {
+		if filled, err = s.readFilled(ctx, "/api/v5/trade/orders-history", from, end, limit+1, &requests, opts...); err != nil {
 			return res, err
 		}
 	}
-	if !s.brief && s.startTime != nil && *s.startTime < recentFrom && int64(len(filled)) < pageLimit {
-		end := recentFrom - 1
-		if s.endTime != nil && *s.endTime < end {
-			end = *s.endTime
-		}
-		older, err := s.fetchFilled(ctx, "/api/v5/trade/orders-history-archive", s.startTime, &end, pageLimit-int64(len(filled)), opts...)
+	if !s.brief && start > 0 && start < recentFrom && len(filled) <= limit {
+		older, err := s.readFilled(ctx, "/api/v5/trade/orders-history-archive", start, min(end, recentFrom-1), limit+1-len(filled), &requests, opts...)
 		if err != nil {
 			return res, err
 		}
 		filled = append(filled, older...)
 	}
-	pageFrom := s.pageFrom(filled, pageLimit)
+	if len(filled) > limit {
+		utils.MarkTruncated(ctx)
+		filled = filled[:limit]
+	}
+	// algo rows updated before the oldest order of a page cut by the limit belong to the next page
+	pageFrom := start
+	if len(filled) == limit {
+		pageFrom = utils.StringToInt64(filled[len(filled)-1].CTime)
+	}
 	out := convertOrdersHistoryOKX(filled)
 	if s.withoutTriggers {
 		sort.SliceStable(out, func(i, j int) bool { return out[i].CreateTime > out[j].CreateTime })
@@ -162,6 +159,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 			out[idx].Price = a.Price
 		}
 	}
+	var standalone []entity.Futures_OrdersHistory
 	for _, a := range algoOut {
 		if idx, ok := indexByAlgoID[a.PositionID]; ok && a.PositionID != "" {
 			mark(idx, a)
@@ -178,14 +176,46 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 			}
 		}
 
-		if a.UpdateTime < pageFrom || (s.endTime != nil && a.UpdateTime > *s.endTime) {
+		if a.UpdateTime < pageFrom || a.UpdateTime > end {
 			continue
 		}
-		out = append(out, a)
+		standalone = append(standalone, a)
 	}
+	rows := mergeAlgoRows(ctx, out, standalone, limit)
+	for i := range rows {
+		if rows[i].TpOrder || rows[i].SlOrder {
+			rows[i].Side = tpslCloseSide(rows[i].PositionSide)
+		}
+	}
+	return rows, nil
+}
 
-	sort.SliceStable(out, func(i, j int) bool { return out[i].CreateTime > out[j].CreateTime })
-	return out, nil
+// HistoryPageTime is the time a row sits at in the paging: an order its creation, an algo row its last update.
+func HistoryPageTime(o entity.Futures_OrdersHistory) int64 {
+	if o.Type == "CONDITIONAL" {
+		return o.UpdateTime
+	}
+	return o.CreateTime
+}
+
+// mergeAlgoRows answers the limit rows newest by their paging time, in that order: a client showing the first rows
+// and going on below the oldest of them then meets every row cut here on its next page.
+func mergeAlgoRows(ctx context.Context, orders, algos []entity.Futures_OrdersHistory, limit int) []entity.Futures_OrdersHistory {
+	out := append(append([]entity.Futures_OrdersHistory{}, orders...), algos...)
+	sort.SliceStable(out, func(i, j int) bool { return HistoryPageTime(out[i]) > HistoryPageTime(out[j]) })
+	if len(out) > limit {
+		utils.MarkTruncated(ctx)
+		out = out[:limit]
+	}
+	return out
+}
+
+// tpslCloseSide: a TP/SL row shows the side that closes its position, whatever side the fill was booked with.
+func tpslCloseSide(positionSide string) string {
+	if positionSide == string(entity.PositionSideTypeLong) {
+		return string(entity.SideTypeSell)
+	}
+	return string(entity.SideTypeBuy)
 }
 
 const algoHistoryTTL = 10 * time.Second
@@ -277,85 +307,44 @@ func algoFiredAfterRead(entry algoHistoryEntry, filled []futures_ordersHistory_R
 	return false
 }
 
-func (s *futures_ordersHistory) pageFrom(filled []futures_ordersHistory_Response, pageLimit int64) int64 {
-	if int64(len(filled)) < pageLimit {
-		if s.startTime != nil {
-			return *s.startTime
-		}
-		return 0
-	}
-	from := utils.StringToInt64(filled[0].CTime)
-	for _, o := range filled[1:] {
-		if t := utils.StringToInt64(o.CTime); t < from {
-			from = t
-		}
-	}
-	return from
-}
-
-func (s *futures_ordersHistory) fetchFilled(ctx context.Context, endpoint string, begin, end *int64, limit int64, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
-	var out []futures_ordersHistory_Response
-	after := ""
-	for page := 0; ; page++ {
-		if page == historyMaxPages {
-			utils.MarkTruncated(ctx)
-			break
-		}
-		m := utils.Params{
-			"instType": "SWAP",
-			"limit":    ordersHistoryMaxLimit,
-		}
-		if s.symbol != nil {
-			m["instId"] = *s.symbol
-		}
-		if begin != nil {
-			m["begin"] = *begin
-		}
-		if end != nil {
-			m["end"] = *end
-		}
-		if s.orderID != nil {
-			m["before"] = *s.orderID
-		}
-		if after != "" {
-			m["after"] = after
-		}
-		r := &utils.Request{Method: http.MethodGet, Endpoint: endpoint, SecType: utils.SecTypeSigned}
-		r.SetParams(m)
-
-		data, _, err := s.callAPI(ctx, r, opts...)
-		if err != nil {
-			return nil, err
-		}
-		var answ struct {
-			Result []futures_ordersHistory_Response `json:"data"`
-		}
-		if err := json.Unmarshal(data, &answ); err != nil {
-			return nil, err
-		}
-		for _, o := range answ.Result {
-			if isExecutedOKXOrder(o) && !isInverseInstId(o.InstId) {
-				out = append(out, o)
+// readFilled reads executed linear orders by cTime newest first; begin and end are ms.
+func (s *futures_ordersHistory) readFilled(ctx context.Context, endpoint string, from, to int64, want int, requests *int, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
+	return readKept(ctx, utils.HistoryRead[futures_ordersHistory_Response]{
+		Start:     from,
+		End:       to,
+		PageLimit: ordersHistoryMaxLimit,
+		Order:     utils.PageNewestFirst,
+		TimeOf:    func(o futures_ordersHistory_Response) int64 { return utils.StringToInt64(o.CTime) },
+		KeyOf:     func(o futures_ordersHistory_Response) string { return o.OrdId },
+		Fetch: func(from, to int64, limit int) ([]futures_ordersHistory_Response, error) {
+			m := utils.Params{"instType": "SWAP", "limit": limit, "end": to}
+			if s.symbol != nil {
+				m["instId"] = *s.symbol
 			}
-		}
-		if len(answ.Result) < ordersHistoryMaxLimit {
-			break
-		}
-		last := answ.Result[len(answ.Result)-1]
-		// The node's next page ends a millisecond before the oldest row, so a millisecond that may go on into the next page is read whole.
-		if (int64(len(out)) >= limit && last.CTime != out[limit-1].CTime) || last.OrdId == after {
-			break
-		}
-		after = last.OrdId
-	}
-	if int64(len(out)) > limit {
-		cut := limit
-		for cut < int64(len(out)) && out[cut].CTime == out[limit-1].CTime {
-			cut++
-		}
-		out = out[:cut]
-	}
-	return out, nil
+			if from > 0 {
+				m["begin"] = from
+			}
+			if s.orderID != nil {
+				m["before"] = *s.orderID
+			}
+			r := &utils.Request{Method: http.MethodGet, Endpoint: endpoint, SecType: utils.SecTypeSigned}
+			r.SetParams(m)
+
+			data, _, err := s.callAPI(ctx, r, opts...)
+			if err != nil {
+				return nil, err
+			}
+			var answ struct {
+				Result []futures_ordersHistory_Response `json:"data"`
+			}
+			if err := json.Unmarshal(data, &answ); err != nil {
+				return nil, err
+			}
+			return answ.Result, nil
+		},
+	}, func(o futures_ordersHistory_Response) bool {
+		return isExecutedOKXOrder(o) && !isInverseInstId(o.InstId)
+	}, want, requests)
 }
 
 func isExecutedOKXOrder(o futures_ordersHistory_Response) bool {

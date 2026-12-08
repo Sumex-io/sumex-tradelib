@@ -211,9 +211,17 @@ func (c *futures_converts) convertPlaceOrder(in futures_placeOrder_Response) (ou
 	out = append(out, entity.PlaceOrder{
 		OrderID:       fmt.Sprintf("%d", in.ID),
 		ClientOrderID: in.Text,
-		Ts:            int64(in.Create_time),
+		Ts:            placedOrderTs(in.Create_time),
 	})
 	return out
+}
+
+// placedOrderTs: Gate states create_time in seconds and leaves it out for a TP/SL, which carries no time of its own.
+func placedOrderTs(createTime float64) int64 {
+	if createTime > 0 {
+		return int64(math.Round(createTime * 1000))
+	}
+	return time.Now().UTC().UnixMilli()
 }
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {

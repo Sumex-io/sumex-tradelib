@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -17,7 +18,6 @@ type futures_positionsHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 }
 
 func (s *futures_positionsHistory) Symbol(symbol string) *futures_positionsHistory {
@@ -40,40 +40,50 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-func (s *futures_positionsHistory) Page(page int64) *futures_positionsHistory {
-	s.page = &page
-	return s
+const futuresPositionsPageSize = 200
+
+// Do reads the closed positions of [start, end]; the venue sorts them by open time while it filters by close time, so full windows split.
+func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
+	limit := kucoinHistoryLimit(s.limit)
+	positions, err := readKucoinHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_PositionsHistory_Response]{
+		Limit:     max(limit, futuresPositionsPageSize),
+		PageLimit: futuresPositionsPageSize,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    func(p futures_PositionsHistory_Response) int64 { return p.CloseTime },
+		KeyOf:     func(p futures_PositionsHistory_Response) string { return p.CloseId },
+	}, func(from, to *int64, limit int) ([]futures_PositionsHistory_Response, error) {
+		return s.fetchPage(ctx, from, to, limit, opts...)
+	})
+	if err != nil {
+		return res, err
+	}
+	out := s.convert.convertPositionsHistory(dropInverse(positions, func(p futures_PositionsHistory_Response) string { return p.Symbol }))
+	sort.SliceStable(out, func(i, j int) bool { return out[i].UpdateTime > out[j].UpdateTime })
+	return cutKucoinHistory(ctx, out, limit), nil
 }
 
-func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
+func (s *futures_positionsHistory) fetchPage(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]futures_PositionsHistory_Response, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v1/history-positions",
 		SecType:  utils.SecTypeSigned,
 	}
 
-	m := utils.Params{}
-
+	m := utils.Params{"limit": limit}
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if from != nil {
+		m["from"] = *from
 	}
-	if s.page != nil && *s.page > 0 {
-		m["pageId"] = *s.page
-	}
-	if s.startTime != nil {
-		m["from"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["to"] = *s.endTime
+	if to != nil {
+		m["to"] = *to
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ struct {
@@ -81,13 +91,10 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 			Items []futures_PositionsHistory_Response `json:"items"`
 		} `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	return s.convert.convertPositionsHistory(dropInverse(answ.Result.Items, func(p futures_PositionsHistory_Response) string { return p.Symbol })), nil
+	return answ.Result.Items, nil
 }
 
 type futures_PositionsHistory_Response struct {

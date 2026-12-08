@@ -52,7 +52,7 @@ func (s *futures_ordersHistory) Limit(limit int) *futures_ordersHistory {
 	return s
 }
 
-// StartTime and EndTime are unix seconds, as Gate takes them.
+// StartTime and EndTime are unix ms; Gate is sent whole seconds.
 func (s *futures_ordersHistory) StartTime(startTime int64) *futures_ordersHistory {
 	s.startTime = &startTime
 	return s
@@ -170,38 +170,30 @@ func (s *futures_ordersHistory) doLatest(ctx context.Context, opts ...utils.Requ
 	return res, nil
 }
 
+// doTimeRange reads the orders of [startTime, endTime] ms up to limit, newest first, with their fees and finished price
+// orders; the orders come in 30-day windows (4 at most) of newest-first orders_timerange pages.
 func (s *futures_ordersHistory) doTimeRange(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
-	from := *s.startTime
-	to := time.Now().Unix()
-	if s.endTime != nil && *s.endTime > 0 {
-		to = *s.endTime
+	limit := 0
+	if s.limit != nil {
+		limit = *s.limit
 	}
-	if from > to {
+	want := gateioHistoryLimit(limit)
+	start, end := *s.startTime, gateioHistoryEnd(s.endTime)
+	if start > end {
 		return res, nil
 	}
-
-	readOrders := func(done func([]gateio_orderTimerange_Response) bool) ([]gateio_orderTimerange_Response, error) {
-		return gateioPages(ctx, func(offset int) ([]gateio_orderTimerange_Response, error) {
-			var page []gateio_orderTimerange_Response
-			err := s.get(ctx, "/api/v4/futures/{settle}/orders_timerange", s.withContract(utils.Params{"from": from, "to": to, "limit": gateioHistoryPageSize, "offset": offset}), &page, opts...)
-			return page, err
-		}, done)
+	if earliest := end - gateioHistoryWindowMs*gateioHistoryMaxWindows; start < earliest {
+		utils.MarkTruncated(ctx)
+		start = earliest
 	}
-	newest := newestOrdersPages{limit: s.limit}
-	ranged, err := readOrders(newest.done)
+
+	ranged, oldest, err := s.readOrders(ctx, start, end, want, opts...)
 	if err != nil {
 		return res, err
 	}
-	if newest.complete {
-		whole, err := s.newerOrdersAllRead(ctx, ranged, newest.lastSecond+1, to, opts...)
-		if err != nil {
-			return res, err
-		}
-		if whole {
-			from = newest.lastSecond
-		} else if ranged, err = readOrders(nil); err != nil {
-			return res, err
-		}
+	from, to := gateioSeconds(start), gateioSeconds(end)
+	if oldest > from {
+		from = oldest
 	}
 	orders := make([]futures_ordersHistory_Response, 0, len(ranged))
 	lastFinish := to
@@ -232,15 +224,76 @@ func (s *futures_ordersHistory) doTimeRange(ctx context.Context, opts ...utils.R
 	}
 
 	sortGateioHistoryNewestFirst(res)
-	if s.limit != nil && *s.limit > 0 && len(res) > *s.limit {
-		// the next window ends a second before the oldest row, so a second is never split
-		cut := *s.limit
-		for cut < len(res) && res[cut].CreateTime/1000 == res[*s.limit-1].CreateTime/1000 {
-			cut++
-		}
-		res = res[:cut]
+	if len(res) > want {
+		utils.MarkTruncated(ctx)
+		res = res[:want]
 	}
 	return res, nil
+}
+
+// readOrders reads orders_timerange until more than want executed orders are known: Gate lists unfilled cancels too, so
+// a read cut at its row limit goes on below its oldest row. oldest is the second the rows read reach down to, 0 when the
+// whole range was read.
+func (s *futures_ordersHistory) readOrders(ctx context.Context, start, end int64, want int, opts ...utils.RequestOption) (out []gateio_orderTimerange_Response, oldest int64, err error) {
+	createdMs := func(o gateio_orderTimerange_Response) int64 {
+		return int64(utils.StringToFloat(o.CreateTime.String()) * 1000)
+	}
+	seen := map[int64]bool{}
+	executed, requests := 0, 0
+	for {
+		inner, cut := utils.WithTruncation(ctx)
+		rawLimit := max(want+1-executed, gateioHistoryPageSize)
+		rows, err := utils.ReadHistory(inner, utils.HistoryRead[gateio_orderTimerange_Response]{
+			Start:       start,
+			End:         end,
+			Limit:       rawLimit,
+			Window:      gateioHistoryWindowMs,
+			PageLimit:   gateioHistoryPageSize,
+			Order:       utils.PageNewestFirst,
+			Unit:        gateioHistoryUnitMs,
+			MaxRequests: gateioHistoryMaxPages - requests,
+			TimeOf:      createdMs,
+			KeyOf:       func(o gateio_orderTimerange_Response) string { return utils.Int64ToString(o.ID) },
+			Fetch: func(from, to int64, limit int) ([]gateio_orderTimerange_Response, error) {
+				requests++
+				var page []gateio_orderTimerange_Response
+				err := s.get(ctx, "/api/v4/futures/{settle}/orders_timerange", s.withContract(utils.Params{"from": gateioSeconds(from), "to": gateioSeconds(to), "limit": limit}), &page, opts...)
+				return page, err
+			},
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		fresh := 0
+		for _, o := range rows {
+			if seen[o.ID] {
+				continue
+			}
+			seen[o.ID] = true
+			fresh++
+			out = append(out, o)
+			if o.toOrder().executed() {
+				executed++
+			}
+		}
+		if !cut() {
+			return out, 0, nil
+		}
+		if len(rows) == 0 {
+			utils.MarkTruncated(ctx)
+			return out, oldest, nil
+		}
+		end = createdMs(rows[len(rows)-1])
+		oldest = gateioSeconds(end)
+		if executed > want {
+			return out, oldest, nil
+		}
+		// cut by the request cap or a second fuller than a page, not by the row limit
+		if fresh == 0 || len(rows) < rawLimit || requests >= gateioHistoryMaxPages {
+			utils.MarkTruncated(ctx)
+			return out, oldest, nil
+		}
+	}
 }
 
 func (s *futures_ordersHistory) appendPriceOrders(ctx context.Context, res []entity.Futures_OrdersHistory, from, to int64, opts ...utils.RequestOption) ([]entity.Futures_OrdersHistory, error) {
@@ -262,48 +315,6 @@ func (s *futures_ordersHistory) appendPriceOrders(ctx context.Context, res []ent
 		}
 	}
 	return append(res, convertGateioFinishedPriceOrdersToHistory(inWindow)...), nil
-}
-
-type newestOrdersPages struct {
-	limit      *int
-	rows       int
-	last       float64
-	limitTime  float64
-	lastSecond int64
-	complete   bool
-}
-
-func (n *newestOrdersPages) done(page []gateio_orderTimerange_Response) bool {
-	if n.limit == nil || *n.limit <= 0 {
-		return false
-	}
-	for _, o := range page {
-		if !o.toOrder().executed() {
-			continue
-		}
-		n.last = utils.StringToFloat(o.CreateTime.String())
-		n.rows++
-		if n.rows == *n.limit {
-			n.limitTime = n.last
-		}
-	}
-	if n.rows > *n.limit && int64(n.last) < int64(n.limitTime) {
-		n.lastSecond = int64(n.last)
-		n.complete = true
-	}
-	return n.complete
-}
-
-func (s *futures_ordersHistory) newerOrdersAllRead(ctx context.Context, read []gateio_orderTimerange_Response, from, to int64, opts ...utils.RequestOption) (bool, error) {
-	seen := 0
-	for _, o := range read {
-		if int64(utils.StringToFloat(o.CreateTime.String())) >= from {
-			seen++
-		}
-	}
-	var probe []gateio_orderTimerange_Response
-	err := s.get(ctx, "/api/v4/futures/{settle}/orders_timerange", s.withContract(utils.Params{"from": from, "to": to, "limit": 1, "offset": seen}), &probe, opts...)
-	return len(probe) == 0, err
 }
 
 const priceOrdersTTL = 10 * time.Second

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -45,7 +47,38 @@ func (s *futures_positionsHistory) Page(page int64) *futures_positionsHistory {
 	return s
 }
 
+// Do reads GET /api/v2/mix/position/history-position over the whole range as one window; full windows split, the row order is not established.
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
+	if s.startTime == nil {
+		rows, err := s.fetch(ctx, s.startTime, s.endTime, s.limit, opts...)
+		return s.convert.convertPositionsHistory(rows), err
+	}
+	end := time.Now().UnixMilli()
+	if s.endTime != nil {
+		end = *s.endTime
+	}
+	rows, err := utils.ReadHistory(ctx, utils.HistoryRead[futures_PositionsHistory_Response]{
+		Start:     *s.startTime,
+		End:       end,
+		Limit:     historyLimit(s.limit),
+		PageLimit: ordersHistoryMaxLimit,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    func(r futures_PositionsHistory_Response) int64 { return utils.StringToInt64(r.CTime) },
+		KeyOf: func(r futures_PositionsHistory_Response) string {
+			return strings.Join([]string{r.Symbol, r.HoldSide, r.PositionId, r.CTime, r.UTime, r.CloseTotalPos, r.Pnl}, "|")
+		},
+		Fetch: func(from, to int64, limit int) ([]futures_PositionsHistory_Response, error) {
+			pageLimit := int64(limit)
+			return s.fetch(ctx, &from, &to, &pageLimit, opts...)
+		},
+	})
+	if err != nil {
+		return res, err
+	}
+	return s.convert.convertPositionsHistory(rows), nil
+}
+
+func (s *futures_positionsHistory) fetch(ctx context.Context, startTime, endTime, limit *int64, opts ...utils.RequestOption) ([]futures_PositionsHistory_Response, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v2/mix/position/history-position",
@@ -56,23 +89,20 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if limit != nil && *limit > 0 {
+		m["limit"] = *limit
 	}
-	// if s.page != nil && *s.page > 0 {
-	// 	m["pageIndex"] = *s.page
-	// }
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
+	if startTime != nil {
+		m["startTime"] = *startTime
 	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if endTime != nil {
+		m["endTime"] = *endTime
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ struct {
@@ -80,13 +110,10 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 			List []futures_PositionsHistory_Response `json:"list"`
 		} `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	return s.convert.convertPositionsHistory(answ.Result.List), nil
+	return answ.Result.List, nil
 }
 
 type futures_PositionsHistory_Response struct {
