@@ -3,6 +3,7 @@ package bitget
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -22,17 +23,17 @@ func (s *futures_getPositionMode) Symbol(symbol string) *futures_getPositionMode
 }
 
 func (s *futures_getPositionMode) Do(ctx context.Context, opts ...utils.RequestOption) (res entity.Futures_PositionsMode, err error) {
+	// /api/v2/mix/account/account needs a symbol, and the account list carries no posMode.
+	if s.symbol == nil || *s.symbol == "" {
+		return res, errors.New("Bitget requires symbol to get futures position mode")
+	}
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v2/mix/account/account",
 		SecType:  utils.SecTypeSigned,
 	}
 
-	m := utils.Params{"productType": "USDT-FUTURES", "marginCoin": "USDT"}
-
-	if s.symbol != nil {
-		m["symbol"] = *s.symbol
-	}
+	m := utils.Params{"productType": "USDT-FUTURES", "marginCoin": "USDT", "symbol": *s.symbol}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
