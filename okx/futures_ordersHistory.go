@@ -184,8 +184,21 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		out = append(out, a)
 	}
 
+	for i := range out {
+		if out[i].TpOrder || out[i].SlOrder {
+			out[i].Side = tpslCloseSide(out[i].PositionSide)
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreateTime > out[j].CreateTime })
 	return out, nil
+}
+
+// tpslCloseSide: a TP/SL row shows the side that closes its position, whatever side the fill was booked with.
+func tpslCloseSide(positionSide string) string {
+	if positionSide == string(entity.PositionSideTypeLong) {
+		return string(entity.SideTypeSell)
+	}
+	return string(entity.SideTypeBuy)
 }
 
 const algoHistoryTTL = 10 * time.Second

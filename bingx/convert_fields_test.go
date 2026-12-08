@@ -51,3 +51,12 @@ func TestPositionsIsolatedMaintenanceMarginFromRiskRate(t *testing.T) {
 		})
 	}
 }
+
+func TestPositionsHistoryMarginModeUppercase(t *testing.T) {
+	for isolated, want := range map[bool]string{true: "ISOLATED", false: "CROSS"} {
+		out := (&futures_converts{}).convertPositionsHistory([]futures_PositionsHistory_Response{{Isolated: isolated}})
+		if len(out) != 1 || out[0].MarginMode != want {
+			t.Fatalf("isolated=%v: %+v, want %s", isolated, out, want)
+		}
+	}
+}

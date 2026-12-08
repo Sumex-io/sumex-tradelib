@@ -35,3 +35,23 @@ func TestFuturesOrderListPositionSide(t *testing.T) {
 		})
 	}
 }
+
+func TestSpotBalanceAvailableLeavesPositionMarginLocked(t *testing.T) {
+	cases := []struct {
+		name, payload, want string
+	}{
+		{"open orders and positions", `{"coin":[{"coin":"USDT","walletBalance":"90","equity":"100","locked":"10","totalPositionIM":"25.5"}]}`, "64.5"},
+		{"nothing locked", `{"coin":[{"coin":"BTC","walletBalance":"0.3","equity":"0.3","locked":"","totalPositionIM":""}]}`, "0.3"},
+		{"margin above equity", `{"coin":[{"coin":"USDT","walletBalance":"5","equity":"5","locked":"1","totalPositionIM":"7"}]}`, "0"},
+	}
+	for _, tc := range cases {
+		var item spot_Balance
+		if err := json.Unmarshal([]byte(tc.payload), &item); err != nil {
+			t.Fatal(err)
+		}
+		out := (&spot_converts{}).convertBalance([]spot_Balance{item})
+		if len(out) != 1 || out[0].Available != tc.want {
+			t.Fatalf("%s: got %+v, want available %s", tc.name, out, tc.want)
+		}
+	}
+}

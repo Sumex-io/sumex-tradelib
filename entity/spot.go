@@ -10,6 +10,7 @@ type AssetsBalance struct {
 	TotalPositionIM string `json:"totalPositionIM,omitempty" bson:"totalPositionIM,omitempty"`
 	UnrealisedPnl   string `json:"unrealisedPnl,omitempty" bson:"unrealisedPnl,omitempty"`
 	Locked          string `json:"locked" bson:"locked"`
+	Available       string `json:"available,omitempty" bson:"available,omitempty"`
 }
 
 type Spot_InstrumentsInfo struct {
@@ -29,6 +30,7 @@ type PlaceOrder struct {
 	ClientOrderID string `json:"clientOrderID" bson:"clientOrderID"`
 	PositionID    string `json:"positionID,omitempty" bson:"positionID,omitempty"`
 	Ts            int64  `json:"ts" bson:"ts"`
+	Price         string `json:"price,omitempty" bson:"price,omitempty"`
 }
 
 type Spot_OrdersList struct {

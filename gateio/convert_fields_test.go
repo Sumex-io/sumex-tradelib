@@ -3,6 +3,7 @@ package gateio
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestGateioOrderSides(t *testing.T) {
@@ -112,5 +113,16 @@ func TestOrderListReduceOnlySide(t *testing.T) {
 	}
 	if out[1].PositionSide != "SHORT" || out[1].ReduceOnly {
 		t.Fatalf("open short: %+v", out[1])
+	}
+}
+
+func TestPlacedFuturesOrderTsInMilliseconds(t *testing.T) {
+	c := &futures_converts{}
+	if got := c.convertPlaceOrder(futures_placeOrder_Response{ID: 1, Create_time: 1796306683.545})[0].Ts; got != 1796306683545 {
+		t.Fatalf("seconds from Gate: ts %d", got)
+	}
+	before := time.Now().UnixMilli()
+	if got := c.convertPlaceOrder(futures_placeOrder_Response{ID: 1})[0].Ts; got < before || got > time.Now().UnixMilli() {
+		t.Fatalf("TP/SL without create_time: ts %d", got)
 	}
 }

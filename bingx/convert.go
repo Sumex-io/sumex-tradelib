@@ -405,9 +405,9 @@ func (c *futures_converts) convertPositionsHistory(in []futures_PositionsHistory
 	}
 
 	for _, item := range in {
-		mMode := "cross"
+		mMode := string(entity.MarginModeTypeCross)
 		if item.Isolated {
-			mMode = "isolated"
+			mMode = string(entity.MarginModeTypeIsolated)
 		}
 		out = append(out, entity.Futures_PositionsHistory{
 			Symbol:              item.Symbol,

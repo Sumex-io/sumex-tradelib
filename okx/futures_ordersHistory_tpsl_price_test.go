@@ -79,3 +79,37 @@ func TestTriggeredLegOfTwoLegAlgoIsTheOneThatFired(t *testing.T) {
 		t.Fatalf("merged %d of %d, orphan seen %v", merged, len(legs), sawOrphan)
 	}
 }
+
+func TestTpSlRowShowsTheSideThatClosesItsPosition(t *testing.T) {
+	orders := loadTestdata[futures_ordersHistory_Response](t, "orders-history-swap-2026-12-03.json")
+	algos := loadTestdata[futures_algoOrderHistory](t, "orders-algo-history-2026-12-03.json")
+	for i := range orders {
+		orders[i].PosSide, orders[i].Side = "short", "sell"
+	}
+	for i := range algos {
+		algos[i].PosSide, algos[i].Side = "short", "sell"
+	}
+	rows := collectOrders(t, &fakeOrdersHistory{orders: orders, algos: algos}, millis(orders[len(orders)-1].CTime), millis(orders[0].CTime), 100)
+	tpsl := 0
+	for _, r := range rows {
+		want := "SELL"
+		if r.TpOrder || r.SlOrder {
+			tpsl++
+			want = "BUY"
+		}
+		if r.Side != want {
+			t.Fatalf("order %s tp=%v sl=%v: side %q, want %q", r.OrderID, r.TpOrder, r.SlOrder, r.Side, want)
+		}
+	}
+	if tpsl == 0 {
+		t.Fatal("testdata has no TP/SL rows")
+	}
+}
+
+func TestTpSlCloseSide(t *testing.T) {
+	for positionSide, want := range map[string]string{"LONG": "SELL", "SHORT": "BUY", "BOTH": "BUY", "": "BUY"} {
+		if got := tpslCloseSide(positionSide); got != want {
+			t.Fatalf("%q: %q, want %q", positionSide, got, want)
+		}
+	}
+}
