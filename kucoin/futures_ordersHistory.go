@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -19,7 +20,6 @@ type futures_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 	brief     bool
 }
 
@@ -43,47 +43,64 @@ func (s *futures_ordersHistory) Limit(limit int64) *futures_ordersHistory {
 	return s
 }
 
-func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
-	s.page = &page
-	return s
-}
-
 // Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
 func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
 	s.brief = brief
 	return s
 }
 
+const (
+	futuresOrdersPageSize = 500
+	futuresFillsPageSize  = 1000
+	// fees used to take up to ten fills pages per 7-day window
+	futuresFillsMaxRequests = 10 * kucoinHistoryMaxWindows
+)
+
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
-	// ------------------------------------------------
-	// 1) Общая история done orders
-	// ------------------------------------------------
-	normalItems, err := s.fetchDoneOrders(ctx, opts...)
-	if err != nil {
+	limit := kucoinHistoryLimit(s.limit)
+	// a full page is read whatever the limit, so unfilled and coin-margined orders dropped below do not shorten the answer
+	orders, err := readKucoinHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_ordersHistory_Response]{
+		Limit:     max(limit, futuresOrdersPageSize),
+		PageLimit: futuresOrdersPageSize,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    func(o futures_ordersHistory_Response) int64 { return o.CreatedAt },
+		KeyOf:     func(o futures_ordersHistory_Response) string { return o.ID },
+	}, func(from, to *int64, limit int) ([]futures_ordersHistory_Response, error) {
+		return s.fetchDoneOrders(ctx, from, to, limit, opts...)
+	})
+	if err != nil || len(orders) == 0 {
 		return res, err
+	}
+	// rows come newest first and an order fills after it is placed, so the fees need the fills from the oldest order on
+	oldest := orders[len(orders)-1].CreatedAt
+	start := &oldest
+	if s.startTime == nil {
+		start = nil
 	}
 
 	var fills []futures_userTrade
 	if !s.brief {
-		if fills, err = s.fetchFills(ctx, opts...); err != nil {
+		if fills, err = s.fetchFills(ctx, start, opts...); err != nil {
 			return res, err
 		}
 	}
 
-	out := s.convert.convertOrdersHistory(dropInverse(normalItems, func(o futures_ordersHistory_Response) string { return o.Symbol }), sumKucoinFeesByOrder(fills))
+	out := s.convert.convertOrdersHistory(dropInverse(orders, func(o futures_ordersHistory_Response) string { return o.Symbol }), sumKucoinFeesByOrder(fills))
 
-	// ------------------------------------------------
-	// 2) Done stop orders для разметки TP/SL
-	// ------------------------------------------------
 	stopItems, err := s.fetchDoneStopOrders(ctx, opts...)
 	if err != nil {
 		return res, err
 	}
+	markKucoinStopOrders(out, stopItems)
 
-	// индексируем историю по clientOid и orderId
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreateTime > out[j].CreateTime })
+	return cutKucoinHistory(ctx, out, limit), nil
+}
+
+// markKucoinStopOrders flags executed orders as TP/SL when a done stop order matches them by clientOid, then by id.
+func markKucoinStopOrders(out []entity.Futures_OrdersHistory, stopItems []futures_stopOrderHistory) {
 	indexByClientOid := make(map[string]int, len(out))
 	indexByOrderID := make(map[string]int, len(out))
-
 	for i := range out {
 		if out[i].ClientOrderID != "" {
 			indexByClientOid[out[i].ClientOrderID] = i
@@ -93,44 +110,27 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		}
 	}
 
-	// размечаем уже исполненные ордера как TP/SL, если нашли соответствующий stop order
 	for _, so := range stopItems {
 		isTP, isSL := kucoinStopFlags(so.Side, so.Stop)
 		if !isTP && !isSL {
 			continue
 		}
-
-		// Сначала матчим по clientOid
-		if so.ClientOid != "" {
-			if idx, ok := indexByClientOid[so.ClientOid]; ok {
-				if isTP {
-					out[idx].TpOrder = true
-				}
-				if isSL {
-					out[idx].SlOrder = true
-				}
+		idx, ok := indexByClientOid[so.ClientOid]
+		if so.ClientOid == "" || !ok {
+			if idx, ok = indexByOrderID[so.ID]; so.ID == "" || !ok {
 				continue
 			}
 		}
-
-		// fallback по id
-		if so.ID != "" {
-			if idx, ok := indexByOrderID[so.ID]; ok {
-				if isTP {
-					out[idx].TpOrder = true
-				}
-				if isSL {
-					out[idx].SlOrder = true
-				}
-				continue
-			}
+		if isTP {
+			out[idx].TpOrder = true
+		}
+		if isSL {
+			out[idx].SlOrder = true
 		}
 	}
-
-	return out, nil
 }
 
-func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
+func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v1/orders",
@@ -138,25 +138,18 @@ func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, opts ...uti
 	}
 
 	m := utils.Params{
-		"status": "done",
+		"status":   "done",
+		"pageSize": limit,
 	}
-
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["pageSize"] = *s.limit
+	if from != nil {
+		m["startAt"] = *from
 	}
-	if s.page != nil && *s.page > 0 {
-		m["currentPage"] = *s.page
+	if to != nil {
+		m["endAt"] = *to
 	}
-	if s.startTime != nil {
-		m["startAt"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["endAt"] = *s.endTime
-	}
-
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
@@ -169,72 +162,23 @@ func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, opts ...uti
 			Items []futures_ordersHistory_Response `json:"items"`
 		} `json:"data"`
 	}
-
 	if err := json.Unmarshal(data, &answ); err != nil {
 		return nil, err
 	}
-
 	return answ.Result.Items, nil
 }
 
-const (
-	futuresFillsPageSize = 1000
-	futuresFillsMaxPages = 10
-)
-
-// fetchFills reads the fills of the same window: the done-orders list carries no fee.
-func (s *futures_ordersHistory) fetchFills(ctx context.Context, opts ...utils.RequestOption) ([]futures_userTrade, error) {
-	var fills []futures_userTrade
-	for page := 1; page <= futuresFillsMaxPages; page++ {
-		items, err := s.fetchFillsPage(ctx, page, opts...)
-		if err != nil {
-			return nil, err
-		}
-		fills = append(fills, items...)
-		if len(items) < futuresFillsPageSize {
-			break
-		}
-		if page == futuresFillsMaxPages {
-			utils.MarkTruncated(ctx)
-		}
-	}
-	return fills, nil
-}
-
-func (s *futures_ordersHistory) fetchFillsPage(ctx context.Context, page int, opts ...utils.RequestOption) ([]futures_userTrade, error) {
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/api/v1/fills",
-		SecType:  utils.SecTypeSigned,
-	}
-
-	m := utils.Params{"pageSize": futuresFillsPageSize, "currentPage": page}
-	if s.symbol != nil {
-		m["symbol"] = *s.symbol
-	}
-	if s.startTime != nil {
-		m["startAt"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["endAt"] = *s.endTime
-	}
-	r.SetParams(m)
-
-	data, _, err := s.callAPI(ctx, r, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	var answ struct {
-		Result struct {
-			Items []futures_userTrade `json:"items"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(data, &answ); err != nil {
-		return nil, err
-	}
-
-	return answ.Result.Items, nil
+// fetchFills reads the fills from the oldest order on: the done-orders list carries no fee.
+func (s *futures_ordersHistory) fetchFills(ctx context.Context, start *int64, opts ...utils.RequestOption) ([]futures_userTrade, error) {
+	return readKucoinHistory(ctx, start, s.endTime, utils.HistoryRead[futures_userTrade]{
+		PageLimit:   futuresFillsPageSize,
+		Order:       utils.PageNewestFirst,
+		MaxRequests: futuresFillsMaxRequests,
+		TimeOf:      futuresFillTime,
+		KeyOf:       func(f futures_userTrade) string { return f.TradeID },
+	}, func(from, to *int64, limit int) ([]futures_userTrade, error) {
+		return fetchKucoinFuturesFills(ctx, s.callAPI, s.symbol, nil, from, to, limit, opts...)
+	})
 }
 
 type kucoinOrderFee struct {
@@ -263,51 +207,45 @@ func sumKucoinFeesByOrder(fills []futures_userTrade) map[string]kucoinOrderFee {
 	return out
 }
 
+// fetchDoneStopOrders reads the done stop orders of the whole range: one placed before the oldest order may have triggered it.
 func (s *futures_ordersHistory) fetchDoneStopOrders(ctx context.Context, opts ...utils.RequestOption) ([]futures_stopOrderHistory, error) {
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/api/v1/stopOrders",
-		SecType:  utils.SecTypeSigned,
-	}
+	return readKucoinHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_stopOrderHistory]{
+		PageLimit: futuresOrdersPageSize,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    func(o futures_stopOrderHistory) int64 { return o.CreatedAt },
+		KeyOf:     func(o futures_stopOrderHistory) string { return o.ID },
+	}, func(from, to *int64, limit int) ([]futures_stopOrderHistory, error) {
+		r := &utils.Request{
+			Method:   http.MethodGet,
+			Endpoint: "/api/v1/stopOrders",
+			SecType:  utils.SecTypeSigned,
+		}
+		m := utils.Params{"status": "done", "pageSize": limit}
+		if s.symbol != nil {
+			m["symbol"] = *s.symbol
+		}
+		if from != nil {
+			m["startAt"] = *from
+		}
+		if to != nil {
+			m["endAt"] = *to
+		}
+		r.SetParams(m)
 
-	m := utils.Params{
-		"status": "done",
-	}
-
-	if s.symbol != nil {
-		m["symbol"] = *s.symbol
-	}
-	if s.limit != nil && *s.limit > 0 {
-		m["pageSize"] = *s.limit
-	}
-	if s.page != nil && *s.page > 0 {
-		m["currentPage"] = *s.page
-	}
-	if s.startTime != nil {
-		m["startAt"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["endAt"] = *s.endTime
-	}
-
-	r.SetParams(m)
-
-	data, _, err := s.callAPI(ctx, r, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	var answ struct {
-		Result struct {
-			Items []futures_stopOrderHistory `json:"items"`
-		} `json:"data"`
-	}
-
-	if err := json.Unmarshal(data, &answ); err != nil {
-		return nil, err
-	}
-
-	return answ.Result.Items, nil
+		data, _, err := s.callAPI(ctx, r, opts...)
+		if err != nil {
+			return nil, err
+		}
+		var answ struct {
+			Result struct {
+				Items []futures_stopOrderHistory `json:"items"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(data, &answ); err != nil {
+			return nil, err
+		}
+		return answ.Result.Items, nil
+	})
 }
 
 type futures_ordersHistory_Response struct {

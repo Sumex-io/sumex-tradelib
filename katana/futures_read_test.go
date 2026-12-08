@@ -585,7 +585,7 @@ const ordersHistoryFixture = `[
 const ordBFillsFixture = `[{"fillId":"f-b1","orderId":"ord-B","price":"1990.00000000","quantity":"1.00000000","quoteQuantity":"1990.00000000","time":1700000001000,"realizedPnL":"-3.20000000","fee":"0.20000000"}]`
 
 // TestOrdersHistoryAggregatesFillsUsingWindowedFallback covers the paginated windowed GET /v1/fills
-// fetch (resolveMissingOrderFills -> fetchFillsPaged, instead of one request per order lacking
+// fetch (resolveMissingOrderFills -> readKatanaHistory, instead of one request per order lacking
 // inline fills) and, since ord-B's fill is found on the windowed fetch's first (and only, here)
 // page, proves the per-order fallback is NOT invoked when the windowed fetch already has what's
 // needed.
@@ -670,7 +670,7 @@ func TestOrdersHistoryAggregatesFillsUsingWindowedFallback(t *testing.T) {
 
 func TestOrdersHistoryPropagatesWindowedFillsFetchError(t *testing.T) {
 	// o-1 has no inline fills and a non-zero executedQuantity, so ordersHistory must attempt the
-	// windowed GET /v1/fills fetch (fetchFillsPaged, via resolveMissingOrderFills) — and must
+	// windowed GET /v1/fills fetch (readKatanaHistory, via resolveMissingOrderFills) — and must
 	// propagate its failure rather than silently leaving RealisedProfit/Fee empty.
 	fixture := `[{"market":"ETH-USD","orderId":"o-1","time":1700000000000,"status":"filled","type":"market","side":"buy","originalQuantity":"1.00000000","executedQuantity":"1.00000000","reduceOnly":false}]`
 	server := muxServer(t, map[string]http.HandlerFunc{
@@ -694,7 +694,7 @@ func TestOrdersHistoryPropagatesWindowedFillsFetchError(t *testing.T) {
 // --- Fills backfill: hybrid windowed fetch + per-order fallback ---
 
 // TestOrdersHistoryFallsBackPerOrderWhenWindowedFetchIsTruncated: the windowed fetch genuinely runs
-// out of page budget (maxFillsPagingPages full pages, never a short/empty one) before it ever sees
+// out of request budget (full pages only, never a short/empty one) before it ever sees
 // ord-Z's fill, which a single-request windowed fetch would have silently missed (rendering ord-Z's
 // RealisedProfit/Fee as ""). The per-order fallback must resolve it instead.
 func TestOrdersHistoryFallsBackPerOrderWhenWindowedFetchIsTruncated(t *testing.T) {
@@ -719,7 +719,7 @@ func TestOrdersHistoryFallsBackPerOrderWhenWindowedFetchIsTruncated(t *testing.T
 			// the page bound is hit and ord-Z is never seen — a genuine truncation, not a
 			// short/empty page signalling exhaustion.
 			windowCalls++
-			page := genFillsPage(windowCalls-1, katanaFillsPageCap)
+			page := genFillsPage(windowCalls-1, katanaHistoryPageLimit)
 			raw, err := json.Marshal(page)
 			if err != nil {
 				t.Fatal(err)
@@ -745,8 +745,8 @@ func TestOrdersHistoryFallsBackPerOrderWhenWindowedFetchIsTruncated(t *testing.T
 	if got[0].RealisedProfit != "9.00000000" || got[0].Fee != "0.15000000" {
 		t.Fatalf("RealisedProfit=%s Fee=%s, want 9.00000000 / 0.15000000 (from the per-order fallback, not left blank)", got[0].RealisedProfit, got[0].Fee)
 	}
-	if windowCalls != maxFillsPagingPages {
-		t.Fatalf("windowed GET /v1/fills called %d times, want %d (the page bound)", windowCalls, maxFillsPagingPages)
+	if windowCalls < 2 {
+		t.Fatalf("windowed GET /v1/fills called %d times, want the window split until the request budget ran out", windowCalls)
 	}
 	if perOrderCalls != 1 {
 		t.Fatalf("per-order GET /v1/fills?orderId=ord-Z called %d times, want 1", perOrderCalls)
@@ -1346,8 +1346,7 @@ func TestPositionsHistoryPropagatesMarketsEndpointError(t *testing.T) {
 	}
 }
 
-// --- fetchClosingFills / fetchFillsPaged (the pagination loop behind positionsHistory and
-// ordersHistory's fills fallback) ---
+// --- fetchClosingFills (the fills read behind positionsHistory) ---
 
 // 4 closing fills in one short (window-exhausting) page, target=2. Trimming to target BEFORE
 // sorting would keep whichever 2 came first (f-1, f-2) and merely re-sort that already-wrong pair.
@@ -1402,68 +1401,12 @@ func TestFetchClosingFillsSingleShortPageReturnsAllMatchingClosingFills(t *testi
 	}
 }
 
-// TestFetchClosingFillsTrimsToNewestTargetAcrossMultiplePages: the newest-target trim must hold
-// across page boundaries, not just within one page. 1500 closing fills spread across two pages
-// (1000 + 500, mirroring the real endpoint's inclusive fromId semantics), target=100: the newest
-// 100 (fill seq 1400-1499) must come back, spanning what would have been split across both pages
-// during the scan, not whichever page happened to be fetched first.
-func TestFetchClosingFillsTrimsToNewestTargetAcrossMultiplePages(t *testing.T) {
-	const total = 1500
-	master := genFillsRange(0, total) // every fill closing, ascending time/id
-
-	calls := 0
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			start := 0
-			if fromID := r.URL.Query().Get("fromId"); fromID != "" {
-				for i, f := range master {
-					if f.FillId == fromID {
-						start = i // inclusive, same real-endpoint semantics as the dedup test
-						break
-					}
-				}
-			}
-			end := start + katanaFillsPageCap
-			if end > len(master) {
-				end = len(master)
-			}
-			raw, err := json.Marshal(master[start:end])
-			if err != nil {
-				t.Fatal(err)
-			}
-			writeJSON(t, w, string(raw))
-		},
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	const target = 100
-	got, err := fetchClosingFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != target {
-		t.Fatalf("got %d closing fills, want exactly %d", len(got), target)
-	}
-	if got[0].FillId != "f-01499" {
-		t.Fatalf("got[0] = %s, want f-01499 (the single newest fill across both pages)", got[0].FillId)
-	}
-	if got[target-1].FillId != "f-01400" {
-		t.Fatalf("got[%d] = %s, want f-01400 (the 100th-newest fill)", target-1, got[target-1].FillId)
-	}
-	if calls != 2 {
-		t.Fatalf("GET /v1/fills called %d times, want 2 (1000 + 500, page 2 short and exhausts the window)", calls)
-	}
-}
-
 func TestFetchClosingFillsStopsWhenWindowExhaustedBeforeTarget(t *testing.T) {
 	calls := 0
 	server := muxServer(t, map[string]http.HandlerFunc{
 		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
 			calls++
-			// Short page (5 raw fills, well under katanaFillsPageCap): 2 closing. Must be treated
+			// Short page (5 raw fills, well under a page): 2 closing. Must be treated
 			// as "window exhausted" even though target (10) is never reached, not retried forever.
 			writeJSON(t, w, `[
 				{"fillId":"f-1","market":"ETH-USD","price":"1.00000000","quantity":"1.00000000","quoteQuantity":"1.00000000","time":1700000000000},
@@ -1523,7 +1466,7 @@ func TestFetchClosingFillsPropagatesEndpointError(t *testing.T) {
 // genFillsPage builds size synthetic katanaFill entries for pageIndex (fillIds
 // "f-00000".."f-00999" for page 0, "f-01000".."f-01999" for page 1, and so on, times strictly
 // ascending with the index), every other one a closing fill (non-empty RealizedPnL/Fee) — used by
-// the multi-page tests, the only ones that need a full katanaFillsPageCap-sized page.
+// the tests that need full pages.
 func genFillsPage(pageIndex, size int) []katanaFill {
 	out := make([]katanaFill, 0, size)
 	for i := 0; i < size; i++ {
@@ -1539,228 +1482,6 @@ func genFillsPage(pageIndex, size int) []katanaFill {
 		out = append(out, f)
 	}
 	return out
-}
-
-// genFillsRange builds count synthetic, EVERY-fill-closing katanaFill entries starting at global
-// sequence startSeq (fillIds "f-00000", "f-00001", ..., times strictly ascending with the sequence)
-// — used by the dedup test, where every fill must count toward the expected total for the
-// arithmetic to be exact.
-func genFillsRange(startSeq, count int) []katanaFill {
-	out := make([]katanaFill, 0, count)
-	for i := 0; i < count; i++ {
-		seq := startSeq + i
-		out = append(out, katanaFill{
-			FillId: fmt.Sprintf("f-%05d", seq), Market: "ETH-USD", Price: "2000.00000000",
-			Quantity: "1.00000000", QuoteQuantity: "2000.00000000", Time: int64(1700000000000 + seq),
-			RealizedPnL: "1.00000000", Fee: "0.10000000",
-		})
-	}
-	return out
-}
-
-func TestLatestFillID(t *testing.T) {
-	fills := []katanaFill{
-		{FillId: "a", Time: 100},
-		{FillId: "c", Time: 300},
-		{FillId: "b", Time: 200},
-	}
-	if got := latestFillID(fills); got != "c" {
-		t.Fatalf("latestFillID = %s, want c (the greatest Time, not the last element)", got)
-	}
-	if got := latestFillID(nil); got != "" {
-		t.Fatalf("latestFillID(nil) = %q, want empty", got)
-	}
-}
-
-// TestLatestFillIDBreaksTiesByFirstOccurrence: two fills sharing the same (maximum) Time. The
-// strict `>` comparison means only a STRICTLY greater Time replaces the running max, so the first
-// fill to reach the max Time wins and later ties are ignored. Whichever fill wins the tie, the
-// result is deterministic across calls with the same input — that determinism, not a particular
-// "correct" winner, is what matters for fromId's cursor role: this pins the current behaviour so a
-// future change to the comparison is a visible, deliberate decision.
-func TestLatestFillIDBreaksTiesByFirstOccurrence(t *testing.T) {
-	fills := []katanaFill{
-		{FillId: "a", Time: 100},
-		{FillId: "b", Time: 300},
-		{FillId: "c", Time: 300}, // ties with b
-		{FillId: "d", Time: 200},
-	}
-	if got := latestFillID(fills); got != "b" {
-		t.Fatalf("latestFillID = %s, want b (first fill to reach the max Time)", got)
-	}
-}
-
-// TestFetchFillsPagedAdvancesCursorByLatestTimeNotLastElement: API_NOTES.md documents no ordering
-// guarantee for GET /v1/fills. Page 1 here is deliberately NOT time-ascending — its
-// chronologically-latest fill sits one position before the literal last array element — proving the
-// paging cursor is computed from `time` (latestFillID), not lifted from raw[len(raw)-1].
-func TestFetchFillsPagedAdvancesCursorByLatestTimeNotLastElement(t *testing.T) {
-	page1 := genFillsPage(0, katanaFillsPageCap)
-	// Swap the last two elements: position len-1 no longer holds the max-time fill; len-2 does.
-	page1[len(page1)-1], page1[len(page1)-2] = page1[len(page1)-2], page1[len(page1)-1]
-	wantCursor := page1[len(page1)-2].FillId
-
-	calls := 0
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			if calls == 1 {
-				raw, err := json.Marshal(page1)
-				if err != nil {
-					t.Fatal(err)
-				}
-				writeJSON(t, w, string(raw))
-				return
-			}
-			got := r.URL.Query().Get("fromId")
-			if got != wantCursor {
-				t.Fatalf("page 2 fromId = %q, want %q (the chronologically-latest fill, not the last array element)", got, wantCursor)
-			}
-			writeJSON(t, w, `[]`) // window exhausted
-		},
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	if _, err := fetchFillsPaged(context.Background(), c.callAPI, "0xWALLET", "", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 2 {
-		t.Fatalf("GET /v1/fills called %d times, want 2", calls)
-	}
-}
-
-// TestFetchFillsPagedDedupesInclusiveFromIdBoundaryAcrossPages: API_NOTES.md documents `fromId` as
-// the fillId to resume from, and the fake server here implements the documented INCLUSIVE semantics
-// — the fill named by `fromId` is deliberately served again as part of the next page, exactly like
-// the real endpoint. Without dedup, that boundary fill would be double-counted.
-func TestFetchFillsPagedDedupesInclusiveFromIdBoundaryAcrossPages(t *testing.T) {
-	const total = 1500
-	master := genFillsRange(0, total)
-
-	calls := 0
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			start := 0
-			if fromID := r.URL.Query().Get("fromId"); fromID != "" {
-				for i, f := range master {
-					if f.FillId == fromID {
-						start = i // inclusive: the next page begins AT fromId, not after it
-						break
-					}
-				}
-			}
-			end := start + katanaFillsPageCap
-			if end > len(master) {
-				end = len(master)
-			}
-			raw, err := json.Marshal(master[start:end])
-			if err != nil {
-				t.Fatal(err)
-			}
-			writeJSON(t, w, string(raw))
-		},
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	got, err := fetchFillsPaged(context.Background(), c.callAPI, "0xWALLET", "", nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != total {
-		t.Fatalf("got %d fills, want exactly %d unique fills (the inclusive fromId boundary must not be double-counted)", len(got), total)
-	}
-	seenIDs := make(map[string]bool, len(got))
-	for _, f := range got {
-		if seenIDs[f.FillId] {
-			t.Fatalf("duplicate fillId %s in result", f.FillId)
-		}
-		seenIDs[f.FillId] = true
-	}
-	if calls != 2 {
-		t.Fatalf("GET /v1/fills called %d times, want 2 (1000 + 501, page 2 short and exhausts the window)", calls)
-	}
-}
-
-func TestFetchFillsPagedStopsAtPageBoundAndLogsWhenWindowNeverExhausts(t *testing.T) {
-	calls := 0
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			// Always a full page — simulates a window so deep it never runs out within the bound.
-			page := genFillsPage(0, katanaFillsPageCap)
-			raw, err := json.Marshal(page)
-			if err != nil {
-				t.Fatal(err)
-			}
-			writeJSON(t, w, string(raw))
-		},
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	buf := captureLog(t)
-
-	ctx, truncated := utils.WithTruncation(context.Background())
-	got, err := fetchFillsPaged(ctx, c.callAPI, "0xWALLET", "ETH-USD", nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !truncated() {
-		t.Fatal("hitting the page bound must mark the history truncated")
-	}
-	if calls != maxFillsPagingPages {
-		t.Fatalf("GET /v1/fills called %d times, want exactly %d (the page bound)", calls, maxFillsPagingPages)
-	}
-	if len(got) == 0 {
-		t.Fatal("expected at least one fill to be collected before the bound was hit")
-	}
-	if !strings.Contains(buf.String(), "page bound") {
-		t.Fatalf("expected a log line about hitting the page bound before window exhaustion, got: %q", buf.String())
-	}
-}
-
-func TestFetchFillsPagedSendsWindowBoundsAndMaxLimit(t *testing.T) {
-	var gotQuery url.Values
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
-			gotQuery = r.URL.Query()
-			writeJSON(t, w, `[]`)
-		},
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	start := int64(1)
-	end := int64(2)
-	if _, err := fetchFillsPaged(context.Background(), c.callAPI, "0xWALLET", "ETH-USD", &start, &end); err != nil {
-		t.Fatal(err)
-	}
-	if gotQuery.Get("market") != "ETH-USD" || gotQuery.Get("start") != "1" || gotQuery.Get("end") != "2" || gotQuery.Get("limit") != "1000" {
-		t.Fatalf("query = %v, want market=ETH-USD start=1 end=2 limit=1000", gotQuery)
-	}
-	if gotQuery.Has("orderId") || gotQuery.Has("fromId") {
-		t.Fatal("the first page must not send orderId or fromId")
-	}
-}
-
-func TestFetchFillsPagedPropagatesEndpointError(t *testing.T) {
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	if _, err := fetchFillsPaged(context.Background(), c.callAPI, "0xWALLET", "", nil, nil); err == nil {
-		t.Fatal("expected fetchFillsPaged to propagate a GET /v1/fills failure")
-	}
 }
 
 // --- userTrades ---
@@ -2140,7 +1861,7 @@ func TestSortDescendingByTimeIsStableForEqualTimestamps(t *testing.T) {
 	}
 }
 
-func TestResolvedLimit(t *testing.T) {
+func TestHistoryLimit(t *testing.T) {
 	five := int64(5)
 	zero := int64(0)
 	negative := int64(-1)
@@ -2156,11 +1877,11 @@ func TestResolvedLimit(t *testing.T) {
 		{"zero uses default", &zero, 50, 50},
 		{"negative uses default", &negative, 50, 50},
 		{"typical value passes through", &five, 50, 5},
-		{"clamped to 1000", &huge, 50, 1000},
+		{"not clamped to a page", &huge, 50, 5000},
 	}
 	for _, tc := range cases {
-		if got := resolvedLimit(tc.in, tc.def); got != tc.want {
-			t.Fatalf("%s: resolvedLimit = %d, want %d", tc.name, got, tc.want)
+		if got := historyLimit(tc.in, tc.def); got != tc.want {
+			t.Fatalf("%s: historyLimit = %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }

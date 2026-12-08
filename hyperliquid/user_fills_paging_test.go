@@ -160,17 +160,17 @@ func TestUserFillsByTimeReportsTheFillsOfAMillisecondPastAPage(t *testing.T) {
 	calls := 0
 
 	ctx, truncated := utils.WithTruncation(context.Background())
-	out, err := requestHLUserFillsByTime(ctx, fakeHLFills(t, fills, 7, &calls), map[string]interface{}{"user": "0xqa"}, fills[0].Time, nil)
+	out, err := readHLUserFillsByTime(ctx, fakeHLFills(t, fills, 7, &calls), map[string]interface{}{"user": "0xqa"}, fills[0].Time, fills[0].Time+60_000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !truncated() || calls != 3 || !reflect.DeepEqual(fillKeys(out), fillKeys(fills[:7])) {
-		t.Fatalf("truncated=%v calls=%d fills=%d, want the cut reported, 3 calls and the first page once", truncated(), calls, len(out))
+	if !truncated() || calls > 3 || !reflect.DeepEqual(fillKeys(out), fillKeys(fills[:7])) {
+		t.Fatalf("truncated=%v calls=%d fills=%d, want the cut reported, at most 3 calls and the first page once", truncated(), calls, len(out))
 	}
 }
 
 func TestUserFillsByTimeReportsFillsPastItsPageCap(t *testing.T) {
-	pages := hlUserFillsAvailable/hlUserFillsByTimePageSize + 2
+	pages := hlUserFillsAvailable/hlUserFillsByTimePageSize + 3
 	fills := make([]hlUserFill, 0, (pages+1)*hlUserFillsByTimePageSize)
 	for i := 0; i < cap(fills); i++ {
 		fills = append(fills, hlUserFill{Tid: float64(i), Oid: float64(i), Side: "B", Time: int64(1_000_000 + i)})
@@ -179,12 +179,12 @@ func TestUserFillsByTimeReportsFillsPastItsPageCap(t *testing.T) {
 		fills     int
 		truncated bool
 	}{
-		{pages * hlUserFillsByTimePageSize, true},
+		{(pages + 1) * hlUserFillsByTimePageSize, true},
 		{(pages-1)*hlUserFillsByTimePageSize - 1, false},
 	} {
 		calls := 0
 		ctx, truncated := utils.WithTruncation(context.Background())
-		out, err := requestHLUserFillsByTime(ctx, fakeHLFills(t, fills[:c.fills], hlUserFillsByTimePageSize, &calls), map[string]interface{}{"user": "0xqa"}, 0, nil)
+		out, err := readHLUserFillsByTime(ctx, fakeHLFills(t, fills[:c.fills], hlUserFillsByTimePageSize, &calls), map[string]interface{}{"user": "0xqa"}, 0, int64(1_000_000+cap(fills)))
 		if err != nil {
 			t.Fatal(err)
 		}

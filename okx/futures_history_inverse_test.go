@@ -50,8 +50,8 @@ func TestOrdersHistoryPagesOfCancelsReportRowsLeftOut(t *testing.T) {
 		cancels       int
 		wantTruncated bool
 	}{
-		{"within the page cap", (historyMaxPages - 1) * ordersHistoryMaxLimit, false},
-		{"past the page cap", historyMaxPages * ordersHistoryMaxLimit, true},
+		{"within the request budget", (historyRequestsPerPage - 3) * ordersHistoryMaxLimit, false},
+		{"past the request budget", historyRequestsPerPage * ordersHistoryMaxLimit, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeOrdersHistory{}
@@ -65,8 +65,8 @@ func TestOrdersHistoryPagesOfCancelsReportRowsLeftOut(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(f.endpoints) > historyMaxPages {
-				t.Fatalf("%d requests, want at most %d", len(f.endpoints), historyMaxPages)
+			if len(f.endpoints) > historyRequestsPerPage {
+				t.Fatalf("%d requests, want at most %d", len(f.endpoints), historyRequestsPerPage)
 			}
 			if truncated() != c.wantTruncated {
 				t.Fatalf("truncated = %v, want %v", truncated(), c.wantTruncated)
@@ -147,7 +147,7 @@ func TestPositionsHistoryInversePositionsDoNotShortenAPage(t *testing.T) {
 
 func TestPositionsHistoryPagesOfInversePositionsReportRowsLeftOut(t *testing.T) {
 	f := &fakePositionsHistory{}
-	for i := 0; i < historyMaxPages*ordersHistoryMaxLimit; i++ {
+	for i := 0; i < historyRequestsPerPage*ordersHistoryMaxLimit; i++ {
 		f.rows = append(f.rows, position(i, 10_000_000-int64(i), "BTC-USD-SWAP"))
 	}
 	f.rows = append(f.rows, position(-1, 1, "DOGE-USDT-SWAP"))
@@ -157,7 +157,7 @@ func TestPositionsHistoryPagesOfInversePositionsReportRowsLeftOut(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 0 || !truncated() || f.calls != historyMaxPages {
+	if len(rows) != 0 || !truncated() || f.calls != historyRequestsPerPage {
 		t.Fatalf("rows %d, truncated %v, calls %d", len(rows), truncated(), f.calls)
 	}
 }

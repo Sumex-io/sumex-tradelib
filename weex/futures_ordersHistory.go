@@ -5,15 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+	"strconv"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
-)
-
-// WeEx caps order/history `limit` at 100 since 2026-09-14; the request weight scales with it.
-const (
-	futuresOrdersHistoryDefaultLimit int64 = 100
-	futuresOrdersHistoryMaxLimit     int64 = 100
 )
 
 type futures_ordersHistory struct {
@@ -24,7 +19,6 @@ type futures_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 
 	orderID *string
 }
@@ -49,134 +43,107 @@ func (s *futures_ordersHistory) Limit(limit int64) *futures_ordersHistory {
 	return s
 }
 
-func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
-	s.page = &page
-	return s
-}
-
 func (s *futures_ordersHistory) OrderID(orderID string) *futures_ordersHistory {
 	s.orderID = &orderID
 	return s
 }
 
-// pageLimit keeps the caller's Limit inside WeEx's documented range and never returns 0, so the
-// request always carries an explicit page size instead of billing weight for their 500-row default.
-func (s *futures_ordersHistory) pageLimit() int64 {
-	if s.limit == nil || *s.limit <= 0 {
-		return futuresOrdersHistoryDefaultLimit
-	}
-	if *s.limit > futuresOrdersHistoryMaxLimit {
-		return futuresOrdersHistoryMaxLimit
-	}
-	return *s.limit
-}
-
+// Do merges the filled orders and the triggered TP/SL of [start, end]; the row order of either list is undocumented, so full windows split.
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
-	var isFullPage bool
-	{
-		r := &utils.Request{
-			Method:   http.MethodGet,
-			Endpoint: "/capi/v3/order/history",
-			SecType:  utils.SecTypeSigned,
-		}
-
-		m := utils.Params{}
-
-		if s.symbol != nil && *s.symbol != "" {
-			m["symbol"] = *s.symbol
-		}
-		m["limit"] = s.pageLimit()
-		if s.page != nil && *s.page >= 0 {
-			m["page"] = *s.page
-		}
-		if s.startTime != nil {
-			m["startTime"] = *s.startTime
-		}
-		if s.endTime != nil {
-			m["endTime"] = *s.endTime
-		}
-
-		r.SetParams(m)
-
-		data, _, e := s.callAPI(ctx, r, opts...)
-		if e != nil {
-			return res, e
-		}
-
+	limit := weexHistoryLimit(s.limit)
+	// a full page is read whatever the limit, so the unfilled orders dropped below do not shorten the answer
+	read := max(limit, weexHistoryPageLimit)
+	orders, err := readWeexHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_ordersHistory_Response]{
+		Limit:     read,
+		PageLimit: weexHistoryPageLimit,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    func(o futures_ordersHistory_Response) int64 { return o.Time },
+		KeyOf:     func(o futures_ordersHistory_Response) string { return strconv.FormatInt(o.OrderId, 10) },
+	}, func(from, to *int64, limit int) ([]futures_ordersHistory_Response, error) {
 		var answ []futures_ordersHistory_Response
-		if e := json.Unmarshal(data, &answ); e != nil {
-			return res, e
-		}
-
-		isFullPage = int64(len(answ)) >= s.pageLimit()
-		res = append(res, s.convert.convertOrdersHistory(answ)...)
+		err := s.fetchPage(ctx, "/capi/v3/order/history", from, to, limit, &answ, opts...)
+		return answ, err
+	})
+	if err != nil {
+		return res, err
 	}
-
-	{
-		r := &utils.Request{
-			Method:   http.MethodGet,
-			Endpoint: "/capi/v3/allAlgoOrders",
-			SecType:  utils.SecTypeSigned,
-		}
-
-		m := utils.Params{"limit": s.pageLimit()}
-		if s.symbol != nil && *s.symbol != "" {
-			m["symbol"] = *s.symbol
-		}
-		if s.startTime != nil {
-			m["startTime"] = *s.startTime
-		}
-		if s.endTime != nil {
-			m["endTime"] = *s.endTime
-		}
-
-		r.SetParams(m)
-
-		data, _, e := s.callAPI(ctx, r, opts...)
-		if e != nil {
-			return res, e
-		}
-
+	algos, err := readWeexHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_algoOrder]{
+		Limit:     read,
+		PageLimit: weexHistoryPageLimit,
+		Order:     utils.PageOrderUnknown,
+		TimeOf:    func(o futures_algoOrder) int64 { return o.CreateTime },
+		KeyOf:     func(o futures_algoOrder) string { return strconv.FormatInt(o.AlgoId, 10) },
+	}, func(from, to *int64, limit int) ([]futures_algoOrder, error) {
 		var answ struct {
 			Orders []futures_algoOrder `json:"orders"`
 		}
-		if e := json.Unmarshal(data, &answ); e != nil {
-			return res, e
-		}
-
-		executed := make(map[string]entity.Futures_OrdersHistory, len(res))
-		var oldest int64
-		for _, order := range res {
-			executed[order.OrderID] = order
-			if oldest == 0 || order.CreateTime < oldest {
-				oldest = order.CreateTime
-			}
-		}
-
-		for _, order := range s.convert.convertAlgoOrdersHistory(answ.Orders, executed) {
-			// Past a full orders page the caller pages by the oldest createTime, so older rows would skip orders.
-			if isFullPage && order.CreateTime < oldest {
-				continue
-			}
-			res = append(res, order)
-		}
-	}
-
-	if s.orderID != nil && *s.orderID != "" {
-		filtered := make([]entity.Futures_OrdersHistory, 0, 1)
-		for _, item := range res {
-			if item.OrderID == *s.orderID {
-				filtered = append(filtered, item)
-			}
-		}
-		res = filtered
-	}
-
-	sort.Slice(res, func(i, j int) bool {
-		return res[i].CreateTime > res[j].CreateTime
+		err := s.fetchPage(ctx, "/capi/v3/allAlgoOrders", from, to, limit, &answ, opts...)
+		return answ.Orders, err
 	})
+	if err != nil {
+		return res, err
+	}
 
-	return res, nil
+	// a list cut at its page or limit is whole only down to its oldest row, so older rows of the other list would leave a gap
+	full := func(n int) bool { return n >= read || (s.startTime == nil && n >= weexHistoryPageLimit) }
+	var floor int64
+	if full(len(orders)) {
+		floor = oldestWeexTime(orders, func(o futures_ordersHistory_Response) int64 { return o.Time })
+	}
+	if full(len(algos)) {
+		floor = max(floor, oldestWeexTime(algos, func(o futures_algoOrder) int64 { return o.CreateTime }))
+	}
+
+	executed := s.convert.convertOrdersHistory(orders)
+	byID := make(map[string]entity.Futures_OrdersHistory, len(executed))
+	for _, order := range executed {
+		byID[order.OrderID] = order
+	}
+	for _, order := range append(executed, s.convert.convertAlgoOrdersHistory(algos, byID)...) {
+		if order.CreateTime < floor || (s.orderID != nil && *s.orderID != "" && order.OrderID != *s.orderID) {
+			continue
+		}
+		res = append(res, order)
+	}
+
+	sort.SliceStable(res, func(i, j int) bool { return res[i].CreateTime > res[j].CreateTime })
+	return cutWeexHistory(ctx, res, limit), nil
+}
+
+func oldestWeexTime[T any](rows []T, timeOf func(T) int64) int64 {
+	var oldest int64
+	for _, row := range rows {
+		if t := timeOf(row); t > 0 && (oldest == 0 || t < oldest) {
+			oldest = t
+		}
+	}
+	return oldest
+}
+
+func (s *futures_ordersHistory) fetchPage(ctx context.Context, endpoint string, from, to *int64, limit int, answ interface{}, opts ...utils.RequestOption) error {
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: endpoint,
+		SecType:  utils.SecTypeSigned,
+	}
+
+	m := utils.Params{"limit": limit}
+	if s.symbol != nil && *s.symbol != "" {
+		m["symbol"] = *s.symbol
+	}
+	if from != nil {
+		m["startTime"] = *from
+	}
+	if to != nil {
+		m["endTime"] = *to
+	}
+	r.SetParams(m)
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, answ)
 }
 
 type futures_ordersHistory_Response struct {

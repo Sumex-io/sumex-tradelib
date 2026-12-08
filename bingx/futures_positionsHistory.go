@@ -17,7 +17,6 @@ type futures_positionsHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 }
 
 func (s *futures_positionsHistory) Symbol(symbol string) *futures_positionsHistory {
@@ -40,52 +39,63 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-func (s *futures_positionsHistory) Page(page int64) *futures_positionsHistory {
-	s.page = &page
-	return s
+// Do reads every position of [startTime, endTime] ms (filtered and served newest first by its open time) up to limit,
+// as one range in pages of 100; without startTime it is one page.
+func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) ([]entity.Futures_PositionsHistory, error) {
+	if s.startTime == nil || *s.startTime <= 0 {
+		limit := 0
+		if s.limit != nil {
+			limit = int(*s.limit)
+		}
+		return s.fetch(ctx, s.startTime, s.endTime, limit, opts...)
+	}
+	return utils.ReadHistory(ctx, utils.HistoryRead[entity.Futures_PositionsHistory]{
+		Start:     *s.startTime,
+		End:       bingxHistoryEnd(s.endTime),
+		Limit:     bingxHistoryLimit(s.limit),
+		PageLimit: bingxPositionsPageLimit,
+		Order:     utils.PageNewestFirst,
+		TimeOf:    func(p entity.Futures_PositionsHistory) int64 { return p.CreateTime },
+		KeyOf:     bingxPositionKey,
+		Fetch: func(from, to int64, limit int) ([]entity.Futures_PositionsHistory, error) {
+			return s.fetch(ctx, &from, &to, limit, opts...)
+		},
+	})
 }
 
-func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
+func (s *futures_positionsHistory) fetch(ctx context.Context, from, to *int64, limit int, opts ...utils.RequestOption) ([]entity.Futures_PositionsHistory, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/openApi/swap/v1/trade/positionHistory",
 		SecType:  utils.SecTypeSigned,
 	}
-
 	m := utils.Params{}
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["pageSize"] = *s.limit
+	if limit > 0 {
+		m["pageSize"] = limit
 	}
-	if s.page != nil && *s.page > 0 {
-		m["pageIndex"] = *s.page
+	if from != nil {
+		m["startTs"] = *from
 	}
-	if s.startTime != nil {
-		m["startTs"] = *s.startTime
-	}
-	if s.endTime != nil {
-		m["endTs"] = *s.endTime
+	if to != nil {
+		m["endTs"] = *to
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-
 	var answ struct {
 		Result struct {
 			PositionHistory []futures_PositionsHistory_Response `json:"positionHistory"`
 		} `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
 	return s.convert.convertPositionsHistory(answ.Result.PositionHistory), nil
 }
 

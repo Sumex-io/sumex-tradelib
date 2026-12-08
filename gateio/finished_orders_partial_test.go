@@ -80,15 +80,15 @@ func TestWholePositionCloseTakesItsSizeFromItsTrades(t *testing.T) {
 	}
 }
 
-func TestNewestOrdersPagesCountFilledWholePositionCloses(t *testing.T) {
-	limit := 1
-	pages := newestOrdersPages{limit: &limit}
-	pages.done([]gateio_orderTimerange_Response{
+// readOrders counts these toward the limit, so a filled close-all is not read past.
+func TestTimerangeOrdersCountFilledWholePositionCloses(t *testing.T) {
+	for _, o := range []gateio_orderTimerange_Response{
 		{ID: 1, Status: "finished", FinishAs: "filled", Size: "0", Left: "0", IsClose: true, CreateTime: "1796305732"},
 		{ID: 2, Status: "finished", FinishAs: "filled", Size: "1", Left: "0", CreateTime: "1796305731"},
-	})
-	if pages.rows != 2 || !pages.complete {
-		t.Fatalf("counted %d executed rows, complete %v", pages.rows, pages.complete)
+	} {
+		if !o.toOrder().executed() {
+			t.Fatalf("order %d is not counted as executed", o.ID)
+		}
 	}
 }
 

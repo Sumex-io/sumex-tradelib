@@ -53,62 +53,38 @@ func (s *futures_positionsHistory) OrderID(orderID string) *futures_positionsHis
 }
 
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
-	limit := int64(ordersHistoryMaxLimit)
-	if s.limit != nil && *s.limit > 0 && *s.limit < limit {
-		limit = *s.limit
+	limit := historyLimit(s.limit)
+	start, end := historySpan(s.startTime, s.endTime)
+	requests := historyBudget(limit)
+	rows, err := readKept(ctx, utils.HistoryRead[futures_PositionsHistory_Response]{
+		Start:     start,
+		End:       end,
+		PageLimit: ordersHistoryMaxLimit,
+		Order:     utils.PageNewestFirst,
+		TimeOf:    func(p futures_PositionsHistory_Response) int64 { return utils.StringToInt64(p.UTime) },
+		KeyOf:     func(p futures_PositionsHistory_Response) string { return p.PosId + "\x00" + p.UTime },
+		Fetch: func(from, to int64, limit int) ([]futures_PositionsHistory_Response, error) {
+			return s.fetchPage(ctx, from, to, limit, opts...)
+		},
+	}, func(p futures_PositionsHistory_Response) bool { return !isInverseInstId(p.InstId) }, limit+1, &requests)
+	if err != nil {
+		return res, err
 	}
-	// before/after are exclusive bounds on uTime; the window is inclusive
-	after := int64(0)
-	if s.endTime != nil && *s.endTime > 0 {
-		after = *s.endTime + 1
+	if len(rows) > limit {
+		utils.MarkTruncated(ctx)
+		rows = rows[:limit]
 	}
-	seen := map[string]bool{}
-	var out []futures_PositionsHistory_Response
-	for page := 0; ; page++ {
-		if page == historyMaxPages {
-			utils.MarkTruncated(ctx)
-			break
-		}
-		rows, err := s.fetchPage(ctx, after, limit, opts...)
-		if err != nil {
-			return res, err
-		}
-		fresh := 0
-		for _, p := range rows {
-			if key := p.PosId + "\x00" + p.UTime; !seen[key] {
-				seen[key] = true
-				fresh++
-				if !isInverseInstId(p.InstId) {
-					out = append(out, p)
-				}
-			}
-		}
-		if int64(len(rows)) < limit || int64(len(out)) >= limit {
-			break
-		}
-		if fresh == 0 {
-			utils.MarkTruncated(ctx)
-			break
-		}
-		// the oldest millisecond is read again, so rows sharing it across pages are not lost
-		after = utils.StringToInt64(rows[len(rows)-1].UTime) + 1
-	}
-	if int64(len(out)) > limit {
-		out = out[:limit]
-	}
-	return s.convert.convertPositionsHistory(out), nil
+	return s.convert.convertPositionsHistory(rows), nil
 }
 
-func (s *futures_positionsHistory) fetchPage(ctx context.Context, after, limit int64, opts ...utils.RequestOption) ([]futures_PositionsHistory_Response, error) {
-	m := utils.Params{"instType": "SWAP", "limit": limit}
+// fetchPage reads [from, to] ms of uTime newest first; before and after are exclusive bounds.
+func (s *futures_positionsHistory) fetchPage(ctx context.Context, from, to int64, limit int, opts ...utils.RequestOption) ([]futures_PositionsHistory_Response, error) {
+	m := utils.Params{"instType": "SWAP", "limit": limit, "after": to + 1}
 	if s.symbol != nil {
 		m["instId"] = *s.symbol
 	}
-	if s.startTime != nil && *s.startTime > 0 {
-		m["before"] = *s.startTime - 1
-	}
-	if after > 0 {
-		m["after"] = after
+	if from > 0 {
+		m["before"] = from - 1
 	}
 	r := &utils.Request{Method: http.MethodGet, Endpoint: "/api/v5/account/positions-history", SecType: utils.SecTypeSigned}
 	r.SetParams(m)

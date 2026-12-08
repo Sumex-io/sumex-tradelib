@@ -21,7 +21,6 @@ type futures_ordersHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 	orderID   *string
 	brief     bool
 }
@@ -43,11 +42,6 @@ func (s *futures_ordersHistory) EndTime(endTime int64) *futures_ordersHistory {
 
 func (s *futures_ordersHistory) Limit(limit int64) *futures_ordersHistory {
 	s.limit = &limit
-	return s
-}
-
-func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
-	s.page = &page
 	return s
 }
 
@@ -87,6 +81,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	if err := json.Unmarshal(data, &answ); err != nil {
 		return nil, err
 	}
+	markHLHistoricalOrdersOutOfReach(ctx, answ, s.startTime)
 
 	var fills []hlUserFill
 	if !s.brief {
@@ -151,25 +146,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return out[i].UpdateTime > out[j].UpdateTime
 	})
 
-	if s.limit != nil && *s.limit > 0 {
-		page := int64(1)
-		if s.page != nil && *s.page > 0 {
-			page = *s.page
-		}
-
-		limit := *s.limit
-		start := (page - 1) * limit
-		if start >= int64(len(out)) {
-			return []entity.Futures_OrdersHistory{}, nil
-		}
-		end := start + limit
-		if end > int64(len(out)) {
-			end = int64(len(out))
-		}
-		out = out[start:end]
-	}
-
-	return out, nil
+	return cutHLHistory(ctx, out, s.limit), nil
 }
 
 func futuresOrdersHistoryMatchSymbol(got string, want string) bool {

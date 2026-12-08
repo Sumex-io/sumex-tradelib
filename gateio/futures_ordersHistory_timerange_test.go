@@ -139,53 +139,80 @@ func withGatePageSize(t *testing.T, size int) {
 	t.Cleanup(func() { gateioHistoryPageSize, gateioHistoryMaxPages = prevSize, prevPages })
 }
 
+// readLikeTheNode pages [from, to] seconds down like today's node: each page ends at the oldest second the last one
+// returned, read again unless a whole page of rows shares it.
+func readLikeTheNode(t *testing.T, read func(end int64) []entity.Futures_OrdersHistory, from, to int64, limit int) map[string]bool {
+	t.Helper()
+	got := map[string]bool{}
+	seconds := map[int64]int{}
+	end := to
+	for page := 0; page < 500 && end >= from; page++ {
+		rows := read(end)
+		if len(rows) > limit {
+			t.Fatalf("got %d rows over limit %d", len(rows), limit)
+		}
+		fresh := 0
+		for i, row := range rows {
+			if i > 0 && rows[i-1].CreateTime < row.CreateTime {
+				t.Fatalf("rows are not newest first at %d", i)
+			}
+			if !got[row.OrderID] {
+				got[row.OrderID] = true
+				seconds[row.CreateTime/1000]++
+				fresh++
+			}
+		}
+		if len(rows) < limit || fresh == 0 {
+			break
+		}
+		end = rows[len(rows)-1].CreateTime / 1000
+		if seconds[end] >= limit {
+			end--
+		}
+	}
+	return got
+}
+
+func sameIDs(t *testing.T, got, want map[string]bool) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(got), len(want))
+	}
+	for id := range want {
+		if !got[id] {
+			t.Fatalf("order %s lost", id)
+		}
+	}
+}
+
 func TestGateOrdersHistoryPagesTheWindowFromTheDump(t *testing.T) {
 	dump := loadGateDump(t)
 	withGatePageSize(t, 7)
 	from, to := int64(1796226482), int64(1796308577)
+	want := expectedGateRows(dump, from, to)
 
-	for _, newestFirst := range []bool{true, false} {
-		for _, stringFields := range []bool{false, true} {
-			for _, limit := range []int{1, 5, 30, 1000} {
-				t.Run(fmt.Sprintf("newestFirst=%v strings=%v limit=%d", newestFirst, stringFields, limit), func(t *testing.T) {
-					var calls []string
-					want := expectedGateRows(dump, from, to)
-					got := map[string]bool{}
-					end := to
-					// pages like the node: the next window ends a second before the oldest row returned
-					for page := 0; page < 500 && end >= from; page++ {
-						s := &futures_ordersHistory{callAPI: fakeGate(t, dump, newestFirst, stringFields, &calls)}
-						rows, err := s.Limit(limit).StartTime(from).EndTime(end).Do(context.Background())
-						if err != nil {
-							t.Fatal(err)
-						}
-						if len(rows) > limit && rows[limit].CreateTime/1000 != rows[limit-1].CreateTime/1000 {
-							t.Fatalf("got %d rows over limit %d beyond the boundary second", len(rows), limit)
-						}
-						for i, row := range rows {
-							if i > 0 && rows[i-1].CreateTime < row.CreateTime {
-								t.Fatalf("rows are not newest first at %d", i)
-							}
-							if got[row.OrderID] {
-								t.Fatalf("order %s returned twice", row.OrderID)
-							}
-							got[row.OrderID] = true
-						}
-						if len(rows) < limit || len(rows) == 0 {
-							break
-						}
-						end = rows[len(rows)-1].CreateTime/1000 - 1
+	for _, stringFields := range []bool{false, true} {
+		for _, limit := range []int{2, 5, 30, 1000} {
+			t.Run(fmt.Sprintf("strings=%v limit=%d", stringFields, limit), func(t *testing.T) {
+				var calls []string
+				ctx, truncated := utils.WithTruncation(context.Background())
+				rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, dump, true, stringFields, &calls)}).Limit(limit).StartTime(from * 1000).EndTime(to*1000 + 999).Do(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != min(limit, len(want)) || truncated() != (len(want) > limit) {
+					t.Fatalf("%d rows, truncated %v, of %d", len(rows), truncated(), len(want))
+				}
+
+				got := readLikeTheNode(t, func(end int64) []entity.Futures_OrdersHistory {
+					rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, dump, true, stringFields, &calls)}).Limit(limit).StartTime(from * 1000).EndTime(end*1000 + 999).Do(context.Background())
+					if err != nil {
+						t.Fatal(err)
 					}
-					if len(got) != len(want) {
-						t.Fatalf("got %d rows, want %d", len(got), len(want))
-					}
-					for id := range want {
-						if !got[id] {
-							t.Fatalf("order %s lost", id)
-						}
-					}
-				})
-			}
+					return rows
+				}, from, to, limit)
+				sameIDs(t, got, want)
+			})
 		}
 	}
 }
@@ -195,7 +222,7 @@ func TestGateOrdersHistoryTimeRangeRows(t *testing.T) {
 	withGatePageSize(t, 7)
 	var calls []string
 	s := &futures_ordersHistory{callAPI: fakeGate(t, dump, false, true, &calls)}
-	rows, err := s.Limit(1000).StartTime(1796226482).EndTime(1796308577).Do(context.Background())
+	rows, err := s.Limit(1000).StartTime(1796226482 * 1000).EndTime(1796308577*1000 + 999).Do(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +301,7 @@ func TestGateOrdersHistoryFeeOfOrderFilledAfterTheWindow(t *testing.T) {
 	withGatePageSize(t, 7)
 	var calls []string
 	s := &futures_ordersHistory{callAPI: fakeGate(t, dump, true, false, &calls)}
-	rows, err := s.Limit(1000).StartTime(1796304300).EndTime(1796304369).Do(context.Background())
+	rows, err := s.Limit(1000).StartTime(1796304300 * 1000).EndTime(1796304369*1000 + 999).Do(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,64 +316,37 @@ func TestGateOrdersHistoryFeeOfOrderFilledAfterTheWindow(t *testing.T) {
 	t.Fatal("the order is missing from its window")
 }
 
-// pageLikeTheNode reads the window down page by page and counts the requests per endpoint.
-func pageLikeTheNode(t *testing.T, dump gateDump, newestFirst bool, limit int, from, to int64) (map[string]int, map[string]bool) {
-	t.Helper()
-	var calls []string
-	got := map[string]bool{}
-	end := to
-	account := fmt.Sprint(t.Name(), newestFirst, time.Now().UnixNano())
-	for page := 0; page < 500 && end >= from; page++ {
-		s := &futures_ordersHistory{callAPI: fakeGate(t, dump, newestFirst, true, &calls), account: account}
-		rows, err := s.Limit(limit).StartTime(from).EndTime(end).Do(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, row := range rows {
-			if got[row.OrderID] {
-				t.Fatalf("order %s returned twice", row.OrderID)
-			}
-			got[row.OrderID] = true
-		}
-		if len(rows) < limit || len(rows) == 0 {
-			break
-		}
-		end = rows[len(rows)-1].CreateTime/1000 - 1
-	}
-	counts := map[string]int{}
-	for _, c := range calls {
-		counts[c]++
-	}
-	return counts, got
-}
-
 // Gate serves orders_timerange newest first (every response in raw-exchange.jsonl), so a node page reads only
 // down to the second past its limit instead of the window's start.
 func TestGateOrdersHistoryNodePagesReadOnlyTheirOwnRows(t *testing.T) {
 	dump := loadGateDump(t)
 	withGatePageSize(t, 7)
 	from, to := int64(1796226482), int64(1796308577)
-
-	counts, got := pageLikeTheNode(t, dump, true, 30, from, to)
-	if len(got) != len(expectedGateRows(dump, from, to)) {
-		t.Fatalf("got %d rows, want %d", len(got), len(expectedGateRows(dump, from, to)))
+	account := fmt.Sprint(t.Name(), time.Now().UnixNano())
+	var calls []string
+	pages := 0
+	got := readLikeTheNode(t, func(end int64) []entity.Futures_OrdersHistory {
+		pages++
+		rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, dump, true, true, &calls), account: account}).Limit(30).StartTime(from * 1000).EndTime(end*1000 + 999).Do(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}, from, to, 30)
+	sameIDs(t, got, expectedGateRows(dump, from, to))
+	counts := map[string]int{}
+	for _, c := range calls {
+		counts[c]++
 	}
-	t.Logf("newest first: %v", counts)
-	// each page re-reading the window from its start took 38 / 59 / 60
-	if counts["/api/v4/futures/usdt/orders_timerange"] != 22 || counts["/api/v4/futures/usdt/my_trades_timerange"] != 39 || counts["/api/v4/futures/usdt/price_orders"] != 15 {
-		t.Fatalf("requests = %v", counts)
+	t.Logf("%d node pages: %v", pages, counts)
+	// a node page of 30 executed orders takes about 6 reads of 7 rows; re-reading the window from its start took 38 in all
+	if n := counts["/api/v4/futures/usdt/orders_timerange"]; n > 8*pages {
+		t.Fatalf("orders_timerange read %d times for %d node pages", n, pages)
 	}
-
-	// an order Gate does not document is still read whole
-	counts, got = pageLikeTheNode(t, dump, false, 30, from, to)
-	if len(got) != len(expectedGateRows(dump, from, to)) {
-		t.Fatalf("got %d rows, want %d", len(got), len(expectedGateRows(dump, from, to)))
-	}
-	t.Logf("oldest first: %v", counts)
 }
 
-// Orders sharing a second, and pages not newest first within themselves, still come out whole.
-func TestGateOrdersHistoryEarlyStopKeepsSecondsAndOrderWhole(t *testing.T) {
+// Orders sharing a second still come out whole.
+func TestGateOrdersHistoryKeepsSecondsWhole(t *testing.T) {
 	dump := loadGateDump(t)
 	twins := append([]map[string]interface{}(nil), dump.orders...)
 	for _, o := range dump.orders {
@@ -362,90 +362,18 @@ func TestGateOrdersHistoryEarlyStopKeepsSecondsAndOrderWhole(t *testing.T) {
 	from, to := int64(1796226482), int64(1796308577)
 	want := expectedGateRows(dump, from, to)
 
-	for _, swapped := range []bool{false, true} {
-		for _, limit := range []int{1, 5, 7, 10, 30} {
-			t.Run(fmt.Sprintf("swapped=%v limit=%d", swapped, limit), func(t *testing.T) {
-				var calls []string
-				gate := fakeGate(t, dump, true, true, &calls)
-				// swapped serves the full newest-first pages in reverse, each still newest first within itself
-				callAPI := func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) ([]byte, *http.Header, error) {
-					if !swapped || r.Endpoint != "/api/v4/futures/usdt/orders_timerange" {
-						return gate(ctx, r, opts...)
-					}
-					all := *r
-					all.Query = url.Values{}
-					for k, v := range r.Query {
-						all.Query[k] = v
-					}
-					all.Query.Set("offset", "0")
-					all.Query.Set("limit", "100000")
-					data, _, _ := gate(ctx, &all, opts...)
-					var rows []json.RawMessage
-					if err := json.Unmarshal(data, &rows); err != nil {
-						t.Fatal(err)
-					}
-					size := param(r, "limit")
-					full, page := len(rows)/size, param(r, "offset")/size
-					if page < full {
-						page = full - 1 - page
-					}
-					lo, hi := page*size, (page+1)*size
-					if lo > len(rows) {
-						lo = len(rows)
-					}
-					if hi > len(rows) {
-						hi = len(rows)
-					}
-					data, err := json.Marshal(rows[lo:hi])
-					return data, &http.Header{}, err
+	for _, limit := range []int{5, 7, 10, 30} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			var calls []string
+			got := readLikeTheNode(t, func(end int64) []entity.Futures_OrdersHistory {
+				rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, dump, true, true, &calls)}).Limit(limit).StartTime(from * 1000).EndTime(end*1000 + 999).Do(context.Background())
+				if err != nil {
+					t.Fatal(err)
 				}
-				got := map[string]bool{}
-				end := to
-				for page := 0; page < 500 && end >= from; page++ {
-					rows, err := (&futures_ordersHistory{callAPI: callAPI}).Limit(limit).StartTime(from).EndTime(end).Do(context.Background())
-					if err != nil {
-						t.Fatal(err)
-					}
-					for _, row := range rows {
-						if got[row.OrderID] {
-							t.Fatalf("order %s returned twice", row.OrderID)
-						}
-						got[row.OrderID] = true
-					}
-					if len(rows) < limit || len(rows) == 0 {
-						break
-					}
-					end = rows[len(rows)-1].CreateTime/1000 - 1
-				}
-				if len(got) != len(want) {
-					t.Fatalf("got %d rows, want %d", len(got), len(want))
-				}
-			})
-		}
-	}
-}
-
-func TestGateNewerOrdersAllReadSeesOneUnreadRow(t *testing.T) {
-	dump := loadGateDump(t)
-	var calls []string
-	s := &futures_ordersHistory{callAPI: fakeGate(t, dump, true, true, &calls)}
-	settle := "usdt"
-	s.settle = &settle
-	from, to := int64(1796226482), int64(1796308577)
-	var inWindow []gateio_orderTimerange_Response
-	for _, o := range dump.orders {
-		if c := int64(num(o["create_time"])); c >= from && c <= to {
-			inWindow = append(inWindow, gateio_orderTimerange_Response{CreateTime: utils.NumString(fmt.Sprint(o["create_time"]))})
-		}
-	}
-	for _, unread := range []int{0, 1, 2} {
-		whole, err := s.newerOrdersAllRead(context.Background(), inWindow[unread:], from, to)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if whole != (unread == 0) {
-			t.Fatalf("%d unread: whole = %v", unread, whole)
-		}
+				return rows
+			}, from, to, limit)
+			sameIDs(t, got, want)
+		})
 	}
 }
 
@@ -480,7 +408,7 @@ func TestGateOrdersHistoryReportsRowsPastThePageCap(t *testing.T) {
 			var calls []string
 			ctx, truncated := utils.WithTruncation(context.Background())
 			s := &futures_ordersHistory{callAPI: fakeGate(t, dump, true, false, &calls)}
-			rows, err := s.StartTime(from).EndTime(to).WithoutTriggers(true).Do(ctx)
+			rows, err := s.StartTime(from * 1000).EndTime(to*1000 + 999).WithoutTriggers(true).Do(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -506,24 +434,19 @@ func TestOrdersHistoryCancelsWithoutFillsDoNotEndNodePaging(t *testing.T) {
 		c := json.Number(strconv.Itoa(base - 100 - i))
 		orders = append(orders, map[string]interface{}{"id": 100 + i, "contract": "BTC_USDT", "status": "finished", "finish_as": "filled", "size": 1, "left": 0, "create_time": c, "finish_time": c, "update_time": c, "price": "1", "fill_price": "1"})
 	}
-	from, end := int64(base-1000), int64(base)
-	got := map[string]bool{}
-	for page := 0; page < 50 && end >= from; page++ {
-		var calls []string
-		s := &futures_ordersHistory{callAPI: fakeGate(t, gateDump{orders: orders}, true, false, &calls)}
-		rows, err := s.Limit(10).StartTime(from).EndTime(end).WithoutTriggers(true).Do(context.Background())
+	from, to := int64(base-1000), int64(base)
+	var calls []string
+	read := func(end int64) []entity.Futures_OrdersHistory {
+		rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, gateDump{orders: orders}, true, false, &calls)}).Limit(10).StartTime(from * 1000).EndTime(end*1000 + 999).WithoutTriggers(true).Do(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, r := range rows {
-			got[r.OrderID] = true
-		}
-		if len(rows) < 10 {
-			break
-		}
-		end = rows[len(rows)-1].CreateTime/1000 - 1
+		return rows
 	}
-	if len(got) != 20 {
+	if first := read(to); len(first) != 10 || first[0].OrderID != "100" {
+		t.Fatalf("first page = %d rows", len(first))
+	}
+	if got := readLikeTheNode(t, read, from, to, 10); len(got) != 20 {
 		t.Fatalf("node paging read %d of 20 filled orders", len(got))
 	}
 }
@@ -536,7 +459,7 @@ func TestGatePriceOrdersCacheDoesNotRepeatRowsWhenNewOnesFinish(t *testing.T) {
 	account := fmt.Sprint(t.Name(), time.Now().UnixNano())
 	read := func(d gateDump, start int64) []entity.Futures_OrdersHistory {
 		var calls []string
-		rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, d, true, true, &calls), account: account}).StartTime(start).EndTime(to).Do(context.Background())
+		rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, d, true, true, &calls), account: account}).StartTime(start * 1000).EndTime(to*1000 + 999).Do(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}

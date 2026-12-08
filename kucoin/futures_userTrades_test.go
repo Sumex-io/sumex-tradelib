@@ -48,7 +48,7 @@ func TestFuturesUserTradesParsesFillInBaseAsset(t *testing.T) {
 	if got.Time != 1793965118015 {
 		t.Errorf("time = %d, want tradeTime in ms", got.Time)
 	}
-	if query.Get("startAt") != "1" || query.Get("endAt") != "2" || query.Get("pageSize") != "500" {
+	if query.Get("startAt") != "1" || query.Get("endAt") != "2" || query.Get("pageSize") != "1000" {
 		t.Errorf("query = %v", query)
 	}
 }
@@ -88,10 +88,10 @@ func TestFuturesPositionsHistoryUsesEndpointParamNames(t *testing.T) {
 		return []byte(`{"code":"200000","data":{"items":[]}}`), nil, nil
 	}}
 
-	if _, err := s.StartTime(1).EndTime(2).Limit(200).Page(3).Do(context.Background()); err != nil {
+	if _, err := s.StartTime(1).EndTime(2).Limit(20).Do(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if query.Get("from") != "1" || query.Get("to") != "2" || query.Get("limit") != "200" || query.Get("pageId") != "3" {
+	if query.Get("from") != "1" || query.Get("to") != "2" || query.Get("limit") != "200" || query.Has("pageId") {
 		t.Errorf("query = %v", query)
 	}
 }

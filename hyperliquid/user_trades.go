@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/utils"
 )
@@ -15,16 +16,17 @@ type hyperliquidUserTradesParams struct {
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
 
 	user            string
-	symbol          *string
 	orderID         *string
 	startTime       *int64
 	endTime         *int64
-	limit           *int64
-	page            *int64
 	aggregateByTime *bool
 	errPrefix       string
 }
 
+// hlHistoryDefaultLimit is the rows a history read returns when the caller sets no limit.
+const hlHistoryDefaultLimit = 1000
+
+// Every fill of the window, newest first: converting and filtering by symbol drop fills, so the caller cuts to its limit.
 func requestHyperliquidUserFills(ctx context.Context, p hyperliquidUserTradesParams, opts ...utils.RequestOption) ([]hlUserFill, error) {
 	if strings.TrimSpace(p.user) == "" {
 		return nil, fmt.Errorf("%s: main user address is empty", p.errPrefix)
@@ -43,7 +45,11 @@ func requestHyperliquidUserFills(ctx context.Context, p hyperliquidUserTradesPar
 		if p.startTime == nil {
 			return nil, fmt.Errorf("%s: startTime is required when using time filters", p.errPrefix)
 		}
-		fills, err = requestHLUserFillsByTime(ctx, p.callAPI, payload, *p.startTime, p.endTime, opts...)
+		end := time.Now().UnixMilli()
+		if p.endTime != nil {
+			end = *p.endTime
+		}
+		fills, err = readHLUserFillsByTime(ctx, p.callAPI, payload, *p.startTime, end, opts...)
 	} else {
 		payload["type"] = "userFills"
 		fills, err = requestHLFills(ctx, p.callAPI, payload, opts...)
@@ -63,28 +69,22 @@ func requestHyperliquidUserFills(ctx context.Context, p hyperliquidUserTradesPar
 		fills = filtered
 	}
 
-	if p.startTime != nil {
-		filtered := make([]hlUserFill, 0, len(fills))
-		for _, item := range fills {
-			if item.Time >= *p.startTime {
-				filtered = append(filtered, item)
-			}
-		}
-		fills = filtered
-	}
-	if p.endTime != nil {
-		filtered := make([]hlUserFill, 0, len(fills))
-		for _, item := range fills {
-			if item.Time <= *p.endTime {
-				filtered = append(filtered, item)
-			}
-		}
-		fills = filtered
-	}
-
 	sort.SliceStable(fills, func(i, j int) bool { return fills[i].Time > fills[j].Time })
 
 	return fills, nil
+}
+
+// cutHLHistory keeps the newest limit rows (default hlHistoryDefaultLimit) and reports the rest as cut.
+func cutHLHistory[T any](ctx context.Context, rows []T, limit *int64) []T {
+	n := hlHistoryDefaultLimit
+	if limit != nil && *limit > 0 {
+		n = int(*limit)
+	}
+	if len(rows) > n {
+		utils.MarkTruncated(ctx)
+		return rows[:n]
+	}
+	return rows
 }
 
 var hlUserFillsByTimePageSize = 2000
@@ -109,50 +109,29 @@ func requestHLFills(ctx context.Context, callAPI hlCallAPI, payload map[string]i
 	return fills, nil
 }
 
-func requestHLUserFillsByTime(ctx context.Context, callAPI hlCallAPI, base map[string]interface{}, startTime int64, endTime *int64, opts ...utils.RequestOption) ([]hlUserFill, error) {
-	seen := make(map[string]struct{})
-	var out []hlUserFill
-	for page := 0; ; page++ {
-		if page > hlUserFillsAvailable/hlUserFillsByTimePageSize+1 {
-			utils.MarkTruncated(ctx)
-			break
-		}
-		payload := make(map[string]interface{}, len(base)+3)
-		for k, v := range base {
-			payload[k] = v
-		}
-		payload["type"] = "userFillsByTime"
-		payload["startTime"] = startTime
-		if endTime != nil {
-			payload["endTime"] = *endTime
-		}
-		fills, err := requestHLFills(ctx, callAPI, payload, opts...)
-		if err != nil {
-			return nil, err
-		}
-		fresh := 0
-		for _, fill := range fills {
-			key := hlFillKey(fill)
-			if _, ok := seen[key]; ok {
-				continue
+// readHLUserFillsByTime reads every fill of [start, end]: userFillsByTime answers the oldest 2000 of an inclusive ms window.
+// One window, no time cap: HL takes any range, and the 10000 fills it keeps bound the pages.
+func readHLUserFillsByTime(ctx context.Context, callAPI hlCallAPI, base map[string]interface{}, start, end int64, opts ...utils.RequestOption) ([]hlUserFill, error) {
+	return utils.ReadHistory(ctx, utils.HistoryRead[hlUserFill]{
+		Start:     start,
+		End:       end,
+		PageLimit: hlUserFillsByTimePageSize,
+		Order:     utils.PageOldestFirst,
+		// a moved window repeats its boundary fills, so the last pages hold a few less than a full page
+		MaxRequests: hlUserFillsAvailable/hlUserFillsByTimePageSize + 3,
+		TimeOf:      func(f hlUserFill) int64 { return f.Time },
+		KeyOf:       hlFillKey,
+		Fetch: func(from, to int64, _ int) ([]hlUserFill, error) {
+			payload := make(map[string]interface{}, len(base)+3)
+			for k, v := range base {
+				payload[k] = v
 			}
-			seen[key] = struct{}{}
-			out = append(out, fill)
-			fresh++
-			if fill.Time > startTime {
-				startTime = fill.Time
-			}
-		}
-		if len(fills) < hlUserFillsByTimePageSize {
-			break
-		}
-		// A full page of fills already read: its millisecond holds more than a page, the rest of it is out of reach.
-		if fresh == 0 {
-			utils.MarkTruncated(ctx)
-			startTime++
-		}
-	}
-	return out, nil
+			payload["type"] = "userFillsByTime"
+			payload["startTime"] = from
+			payload["endTime"] = to
+			return requestHLFills(ctx, callAPI, payload, opts...)
+		},
+	})
 }
 
 // A self-trade gives the account two fills with one tid, one per order.

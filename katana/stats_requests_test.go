@@ -101,7 +101,8 @@ func TestStatsLoadOfASettledWindowReadsWalletAndFillsOnce(t *testing.T) {
 func TestStatsLoadOfAnOpenWindowRereadsFills(t *testing.T) {
 	c, counts := countingKatana(t)
 	statsLoad(t, c, 1699990000000, time.Now().UnixMilli())
-	if counts.get("/v1/wallets") != 1 || counts.get("/v1/fills") != 2 {
+	// the fake answers every window with the same fills; what matters is that none came from the cache
+	if counts.get("/v1/wallets") != 1 || counts.get("/v1/fills") < 2 {
 		t.Fatalf("requests = %v", counts.paths)
 	}
 }

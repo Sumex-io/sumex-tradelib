@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -64,37 +67,69 @@ func (s *futures_positionsHistory) OrderID(orderID string) *futures_positionsHis
 	return s
 }
 
+// Do reads GET /v5/position/closed-pnl in 7-day windows newest first, every window of the range, paging each by moving its end back.
 func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_PositionsHistory, err error) {
+	if s.startTime == nil || (s.cursor != nil && *s.cursor != "") {
+		rows, err := s.fetch(ctx, s.startTime, s.endTime, s.limit, s.cursor, opts...)
+		return s.convert.convertPositionsHistory(rows), err
+	}
+	end := time.Now().UnixMilli()
+	if s.endTime != nil {
+		end = *s.endTime
+	}
+	rows, err := utils.ReadHistory(ctx, utils.HistoryRead[futures_PositionsHistory_Response]{
+		Start:     *s.startTime,
+		End:       end,
+		Limit:     historyLimit(s.limit),
+		Window:    historyWindowMs,
+		PageLimit: closedPnlPageLimit,
+		Order:     utils.PageNewestFirst,
+		TimeOf:    func(r futures_PositionsHistory_Response) int64 { return utils.StringToInt64(r.CreatedTime) },
+		KeyOf: func(r futures_PositionsHistory_Response) string {
+			return strings.Join([]string{r.Symbol, r.Side, strconv.FormatInt(r.PositionIdx, 10), r.OrderId, r.CreatedTime, r.UpdatedTime, r.ClosedSize, r.ClosedPnl}, "|")
+		},
+		Fetch: func(from, to int64, limit int) ([]futures_PositionsHistory_Response, error) {
+			pageLimit := int64(limit)
+			return s.fetch(ctx, &from, &to, &pageLimit, nil, opts...)
+		},
+	})
+	if err != nil {
+		return res, err
+	}
+	return s.convert.convertPositionsHistory(rows), nil
+}
+
+func (s *futures_positionsHistory) fetch(ctx context.Context, startTime, endTime, limit *int64, cursor *string, opts ...utils.RequestOption) ([]futures_PositionsHistory_Response, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/v5/position/closed-pnl",
 		SecType:  utils.SecTypeSigned,
 	}
 
-	m := utils.Params{"category": "linear", "limit": 100}
+	m := utils.Params{"category": "linear", "limit": closedPnlPageLimit}
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
 	if s.category != nil {
 		m["category"] = *s.category
 	}
-	if s.limit != nil && *s.limit > 0 {
-		m["limit"] = *s.limit
+	if limit != nil && *limit > 0 {
+		m["limit"] = *limit
 	}
-	if s.cursor != nil && *s.cursor != "" {
-		m["cursor"] = *s.cursor
+	if cursor != nil && *cursor != "" {
+		m["cursor"] = *cursor
 	}
-	if s.startTime != nil {
-		m["startTime"] = *s.startTime
+	if startTime != nil {
+		m["startTime"] = *startTime
 	}
-	if s.endTime != nil {
-		m["endTime"] = *s.endTime
+	if endTime != nil {
+		m["endTime"] = *endTime
 	}
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ struct {
@@ -102,13 +137,10 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 			List []futures_PositionsHistory_Response `json:"list"`
 		} `json:"result"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
-
-	return s.convert.convertPositionsHistory(answ.Result.List), nil
+	return answ.Result.List, nil
 }
 
 type futures_PositionsHistory_Response struct {

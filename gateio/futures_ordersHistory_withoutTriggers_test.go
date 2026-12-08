@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
 )
 
@@ -21,28 +22,23 @@ func TestGateOrdersHistoryWithoutTriggersSkipsPriceOrders(t *testing.T) {
 		}
 	}
 
-	for _, limit := range []int{1, 5, 30, 1000} {
+	for _, limit := range []int{2, 5, 30, 1000} {
 		t.Run(fmt.Sprint("limit=", limit), func(t *testing.T) {
 			var calls []string
 			got := map[string]bool{}
-			end := to
-			for page := 0; page < 500 && end >= from; page++ {
-				s := &futures_ordersHistory{callAPI: fakeGate(t, dump, true, true, &calls)}
-				rows, err := s.Limit(limit).StartTime(from).EndTime(end).WithoutTriggers(true).Do(context.Background())
+			read := func(end int64) []entity.Futures_OrdersHistory {
+				rows, err := (&futures_ordersHistory{callAPI: fakeGate(t, dump, true, true, &calls)}).Limit(limit).StartTime(from * 1000).EndTime(end*1000 + 999).WithoutTriggers(true).Do(context.Background())
 				if err != nil {
 					t.Fatal(err)
 				}
 				for _, row := range rows {
-					if row.Type == "TRIGGER" || got[row.OrderID] {
+					if row.Type == "TRIGGER" {
 						t.Fatalf("row %s %s", row.OrderID, row.Type)
 					}
-					got[row.OrderID] = true
 				}
-				if len(rows) < limit || len(rows) == 0 {
-					break
-				}
-				end = rows[len(rows)-1].CreateTime/1000 - 1
+				return rows
 			}
+			got = readLikeTheNode(t, read, from, to, limit)
 			for _, c := range calls {
 				if c == "/api/v4/futures/usdt/price_orders" {
 					t.Fatalf("price_orders read without triggers: %v", calls)

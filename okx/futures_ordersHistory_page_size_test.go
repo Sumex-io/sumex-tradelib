@@ -25,7 +25,7 @@ func TestOrdersHistoryReadsFullVenuePagesForASmallRemainder(t *testing.T) {
 		id--
 		archive = append(archive, futures_ordersHistory_Response{InstId: "BTC-USDT-SWAP", OrdId: strconv.Itoa(id), State: "canceled", AccFillSz: "0", CTime: strconv.FormatInt(now-10*day-int64(i)*1000, 10)})
 	}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 1; i++ {
 		id--
 		archive = append(archive, futures_ordersHistory_Response{InstId: "BTC-USDT-SWAP", OrdId: strconv.Itoa(id), State: "filled", AccFillSz: "1", CTime: strconv.FormatInt(now-11*day-int64(i)*1000, 10)})
 	}
@@ -39,10 +39,9 @@ func TestOrdersHistoryReadsFullVenuePagesForASmallRemainder(t *testing.T) {
 			src = archive
 		}
 		limit, _ := strconv.Atoi(r.Query.Get("limit"))
-		after := r.Query.Get("after")
 		var page []futures_ordersHistory_Response
 		for _, o := range src {
-			if after != "" && utils.StringToInt64(o.OrdId) >= utils.StringToInt64(after) {
+			if c := utils.StringToInt64(o.CTime); c < utils.StringToInt64(r.Query.Get("begin")) || c > utils.StringToInt64(r.Query.Get("end")) {
 				continue
 			}
 			page = append(page, o)

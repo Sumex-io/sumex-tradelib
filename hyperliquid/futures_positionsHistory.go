@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -20,7 +21,6 @@ type futures_positionsHistory struct {
 	startTime *int64
 	endTime   *int64
 	limit     *int64
-	page      *int64
 	orderID   *string
 }
 
@@ -44,11 +44,6 @@ func (s *futures_positionsHistory) Limit(limit int64) *futures_positionsHistory 
 	return s
 }
 
-func (s *futures_positionsHistory) Page(page int64) *futures_positionsHistory {
-	s.page = &page
-	return s
-}
-
 func (s *futures_positionsHistory) OrderID(orderID string) *futures_positionsHistory {
 	s.orderID = &orderID
 	return s
@@ -66,7 +61,12 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 	var answ []hlUserFill
 	switch {
 	case s.startTime != nil:
-		answ, err = requestHLUserFillsByTime(ctx, s.callAPI, payload, *s.startTime, s.endTime, opts...)
+		end := time.Now().UnixMilli()
+		if s.endTime != nil {
+			end = *s.endTime
+		}
+		// positions are built from every fill of the window, so the whole window is read before the limit cuts
+		answ, err = readHLUserFillsByTime(ctx, s.callAPI, payload, *s.startTime, end, opts...)
 	case s.endTime != nil:
 		payload["type"] = "userFillsByTime"
 		payload["endTime"] = *s.endTime
@@ -127,25 +127,7 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 		return out[i].UpdateTime > out[j].UpdateTime
 	})
 
-	if s.limit != nil && *s.limit > 0 {
-		page := int64(1)
-		if s.page != nil && *s.page > 0 {
-			page = *s.page
-		}
-
-		limit := *s.limit
-		start := (page - 1) * limit
-		if start >= int64(len(out)) {
-			return []entity.Futures_PositionsHistory{}, nil
-		}
-		end := start + limit
-		if end > int64(len(out)) {
-			end = int64(len(out))
-		}
-		out = out[start:end]
-	}
-
-	return out, nil
+	return cutHLHistory(ctx, out, s.limit), nil
 }
 
 type hlUserFill struct {

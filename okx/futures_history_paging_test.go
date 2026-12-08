@@ -31,8 +31,8 @@ func TestPositionsHistoryWindowIsInclusiveOnUTime(t *testing.T) {
 	if _, err := (&futures_positionsHistory{callAPI: s.callAPI}).StartTime(0).Do(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if query["before"] != "" || query["after"] != "" {
-		t.Fatalf("query without a window = %v", query)
+	if query["before"] != "" || millis(query["after"]) < time.Now().UnixMilli() {
+		t.Fatalf("query without a window = %v, want no before and after past now", query)
 	}
 }
 
@@ -117,35 +117,61 @@ func mustJSON[T any](rows []T) []byte {
 	return data
 }
 
-// collectOrders pages like the node does: down from the oldest order of a full page.
+// collectOrders pages like the site does: it asks one row more than it shows, goes on below the oldest paging time
+// of a full page, and when that time is shared with the probe row asks it again, leaving out the rows already shown.
 func collectOrders(t *testing.T, f *fakeOrdersHistory, start, end, limit int64) []entity.Futures_OrdersHistory {
 	t.Helper()
 	var all []entity.Futures_OrdersHistory
+	excluded := map[string]bool{}
 	for page := 0; page < 1000; page++ {
-		rows, err := (&futures_ordersHistory{callAPI: f.serve}).StartTime(start).EndTime(end).Limit(limit).Do(context.Background())
+		rows, err := (&futures_ordersHistory{callAPI: f.serve}).StartTime(start).EndTime(end).Limit(limit + 1).Do(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i := 1; i < len(rows); i++ {
-			if rows[i].CreateTime > rows[i-1].CreateTime {
+			if HistoryPageTime(rows[i]) > HistoryPageTime(rows[i-1]) {
 				t.Fatalf("page %d is not newest first at row %d", page, i)
 			}
 		}
-		all = append(all, rows...)
-		oldest, orders := int64(0), int64(0)
+		full := int64(len(rows)) > limit
+		var fresh []entity.Futures_OrdersHistory
 		for _, r := range rows {
-			if r.Type == "CONDITIONAL" {
-				continue
-			}
-			orders++
-			if oldest == 0 || r.CreateTime < oldest {
-				oldest = r.CreateTime
+			if !excluded[r.OrderID] {
+				fresh = append(fresh, r)
 			}
 		}
-		if orders < limit {
+		if len(fresh) == 0 {
 			return all
 		}
-		end = oldest - 1
+		shown := fresh[:min(int64(len(fresh)), limit)]
+		all = append(all, shown...)
+		if !full && int64(len(fresh)) <= limit {
+			return all
+		}
+		boundary := int64(0)
+		for _, r := range shown {
+			if pt := HistoryPageTime(r); boundary == 0 || pt < boundary {
+				boundary = pt
+			}
+		}
+		shared := int64(len(fresh)) <= limit
+		for _, r := range fresh[len(shown):] {
+			shared = shared || HistoryPageTime(r) == boundary
+		}
+		if !shared {
+			excluded = map[string]bool{}
+			end = boundary - 1
+			continue
+		}
+		if end != boundary {
+			excluded = map[string]bool{}
+		}
+		for _, r := range shown {
+			if HistoryPageTime(r) == boundary {
+				excluded[r.OrderID] = true
+			}
+		}
+		end = boundary
 	}
 	t.Fatal("paging did not end")
 	return nil
@@ -161,7 +187,8 @@ func TestOrdersHistoryPagesDumpedOrdersOnce(t *testing.T) {
 	}
 	start, end := millis(orders[len(orders)-1].CTime), millis(orders[0].CTime)
 
-	for _, limit := range []int64{1, 7, 20, 100} {
+	// limit 1 cannot pass a fired algo's update time shared with the order it placed: the site needs a tie under limit+1 rows
+	for _, limit := range []int64{2, 7, 20, 100} {
 		f := &fakeOrdersHistory{orders: orders, algos: algos}
 		rows := collectOrders(t, f, start, end, limit)
 
@@ -209,7 +236,8 @@ func TestOrdersHistoryReadsTheArchiveForTheOlderPart(t *testing.T) {
 	}{
 		{"recent window", now - 3*day, 100, []string{"/api/v5/trade/orders-history"}, []string{"new"}},
 		{"window over both", now - 28*day, 100, []string{"/api/v5/trade/orders-history", "/api/v5/trade/orders-history-archive"}, []string{"new", "week", "old", "older"}},
-		{"recent part fills the page", now - 28*day, 2, []string{"/api/v5/trade/orders-history"}, []string{"new", "week"}},
+		{"recent part fills the page", now - 28*day, 2, []string{"/api/v5/trade/orders-history", "/api/v5/trade/orders-history-archive"}, []string{"new", "week"}},
+		{"recent part holds more than the limit", now - 28*day, 1, []string{"/api/v5/trade/orders-history"}, []string{"new"}},
 	}
 	for _, c := range cases {
 		f := &fakeOrdersHistory{orders: orders}
@@ -279,7 +307,8 @@ func TestOrdersHistoryKeepsOrdersCanceledAfterAPartialFill(t *testing.T) {
 		rows := collectOrders(t, f, now-24*60*60*1000, now, limit)
 		return len(f.endpoints), rows
 	}
-	for _, limit := range []int64{1, 7, 20, 100} {
+	// limit 1 cannot pass a fired algo's update time shared with the order it placed: the site needs a tie under limit+1 rows
+	for _, limit := range []int64{2, 7, 20, 100} {
 		withoutCancels, _ := requests(executed, limit)
 		got, rows := requests(all, limit)
 		if len(rows) != len(executed) {
@@ -298,22 +327,39 @@ func TestOrdersHistoryKeepsOrdersCanceledAfterAPartialFill(t *testing.T) {
 	}
 }
 
-// Orders sharing the millisecond a node page ends on are all on that page: the next one ends a millisecond earlier.
-func TestOrdersHistoryKeepsAMillisecondOnOnePage(t *testing.T) {
-	dump := loadTestdata[futures_ordersHistory_Response](t, "orders-history-swap-2026-12-03.json")
-	for _, tc := range []struct{ limit, edge int }{{7, 6}, {7, 5}, {100, 99}, {100, 98}} {
-		orders := append([]futures_ordersHistory_Response(nil), dump...)
-		orders[tc.edge+1].CTime = orders[tc.edge].CTime
-		orders[tc.edge+2].CTime = orders[tc.edge].CTime
-		rows := collectOrders(t, &fakeOrdersHistory{orders: orders}, millis(orders[len(orders)-1].CTime), millis(orders[0].CTime), int64(tc.limit))
-		seen := map[string]int{}
+func TestOrdersHistoryCutsARecentAlgoRowToTheLimit(t *testing.T) {
+	now := time.Now().UnixMilli()
+	var orders []futures_ordersHistory_Response
+	for i := 0; i < 12; i++ {
+		orders = append(orders, futures_ordersHistory_Response{InstId: "BTC-USDT-SWAP", OrdId: strconv.Itoa(100 + i), State: "filled", AccFillSz: "1", CTime: strconv.FormatInt(now-int64(i+1)*60_000, 10)})
+	}
+	algo := loadTestdata[futures_algoOrderHistory](t, "orders-algo-history-2026-12-03.json")[0]
+	algo.AlgoId, algo.AlgoClOrdId, algo.InstId, algo.State = "algo", "", "BTC-USDT-SWAP", "effective"
+	algo.CTime, algo.UTime = strconv.FormatInt(now-30*60_000, 10), strconv.FormatInt(now-30_000, 10)
+
+	const limit = 5
+	ctx, truncated := utils.WithTruncation(context.Background())
+	f := &fakeOrdersHistory{orders: orders, algos: []futures_algoOrderHistory{algo}}
+	rows, err := (&futures_ordersHistory{callAPI: f.serve}).StartTime(now - 60*60_000).EndTime(now).Limit(limit).Do(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != limit || !truncated() || rows[0].OrderID != "algo" {
+		t.Fatalf("got %d rows truncated=%v first=%v, want %d led by the algo row", len(rows), truncated(), rows[0].OrderID, limit)
+	}
+	cursor := HistoryPageTime(rows[len(rows)-1])
+	for _, o := range orders {
+		listed := false
 		for _, r := range rows {
-			seen[r.OrderID]++
+			listed = listed || r.OrderID == o.OrdId
 		}
-		for _, o := range orders {
-			if seen[o.OrdId] != 1 {
-				t.Fatalf("limit %d, tie at %d: order %s listed %d times", tc.limit, tc.edge, o.OrdId, seen[o.OrdId])
-			}
+		if !listed && millis(o.CTime) >= cursor {
+			t.Fatalf("order %s at %s is cut from a page whose cursor %d is older", o.OrdId, o.CTime, cursor)
 		}
+	}
+
+	all := collectOrders(t, &fakeOrdersHistory{orders: orders, algos: []futures_algoOrderHistory{algo}}, now-60*60_000, now, limit)
+	if len(all) != len(orders)+1 {
+		t.Fatalf("site paging listed %d rows, want %d", len(all), len(orders)+1)
 	}
 }

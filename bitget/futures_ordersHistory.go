@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -47,9 +48,21 @@ func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
 	return s
 }
 
-const ordersHistoryMaxLimit = 100
+const (
+	ordersHistoryMaxLimit = 100
+	historyWindowMs       = int64(30 * 24 * time.Hour / time.Millisecond)
+	historyMaxWindows     = 3
+	historyMaxLimit       = 100
+)
 
 var ordersHistoryMaxPages = 20
+
+func historyLimit(limit *int64) int {
+	if limit == nil || *limit <= 0 {
+		return historyMaxLimit
+	}
+	return int(*limit)
+}
 
 // Brief reads one page, as before paging past unfilled orders: enough for the TP/SL poll.
 func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
@@ -57,12 +70,44 @@ func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
 	return s
 }
 
+// Do reads GET /api/v2/mix/order/orders-history in 30-day windows; full windows split, the row order is not established.
+// One read of a window pages past unfilled orders, so the venue requests of the whole call share one budget.
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
-	pageLimit := int64(ordersHistoryMaxLimit)
-	if s.limit != nil && *s.limit > 0 && *s.limit < pageLimit {
-		pageLimit = *s.limit
+	if s.brief || s.startTime == nil {
+		pageLimit := int64(ordersHistoryMaxLimit)
+		if s.limit != nil && *s.limit > 0 && *s.limit < pageLimit {
+			pageLimit = *s.limit
+		}
+		requests := ordersHistoryMaxPages
+		if s.brief {
+			requests = 1
+		}
+		executed, err := s.fetchExecuted(ctx, s.startTime, s.endTime, pageLimit, &requests, opts...)
+		if err != nil {
+			return res, err
+		}
+		return convertOrdersHistoryBitget(executed), nil
 	}
-	executed, err := s.fetchExecuted(ctx, pageLimit, opts...)
+	end := time.Now().UnixMilli()
+	if s.endTime != nil {
+		end = *s.endTime
+	}
+	limit := historyLimit(s.limit)
+	requests := 10*((max(limit, ordersHistoryMaxLimit)+ordersHistoryMaxLimit-1)/ordersHistoryMaxLimit) + 4*historyMaxWindows
+	executed, err := utils.ReadHistory(ctx, utils.HistoryRead[futures_ordersHistory_Response]{
+		Start:      *s.startTime,
+		End:        end,
+		Limit:      limit,
+		Window:     historyWindowMs,
+		MaxWindows: historyMaxWindows,
+		PageLimit:  ordersHistoryMaxLimit,
+		Order:      utils.PageOrderUnknown,
+		TimeOf:     func(o futures_ordersHistory_Response) int64 { return utils.StringToInt64(o.CTime) },
+		KeyOf:      func(o futures_ordersHistory_Response) string { return o.OrderId },
+		Fetch: func(from, to int64, limit int) ([]futures_ordersHistory_Response, error) {
+			return s.fetchExecuted(ctx, &from, &to, int64(limit), &requests, opts...)
+		},
+	})
 	if err != nil {
 		return res, err
 	}
@@ -170,14 +215,15 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 }
 
 // Pages past unfilled orders so a full page of executed ones still means the window holds more.
-func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, limit int64, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
+func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, startTime, endTime *int64, limit int64, requests *int, opts ...utils.RequestOption) ([]futures_ordersHistory_Response, error) {
 	var out []futures_ordersHistory_Response
 	cursor := ""
-	for page := 0; ; page++ {
-		if page == ordersHistoryMaxPages {
+	for {
+		if *requests <= 0 {
 			utils.MarkTruncated(ctx)
 			break
 		}
+		*requests--
 		m := utils.Params{
 			"productType": "USDT-FUTURES",
 			"marginCoin":  "USDT",
@@ -186,11 +232,11 @@ func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, limit int64, 
 		if s.symbol != nil {
 			m["symbol"] = *s.symbol
 		}
-		if s.startTime != nil {
-			m["startTime"] = *s.startTime
+		if startTime != nil {
+			m["startTime"] = *startTime
 		}
-		if s.endTime != nil {
-			m["endTime"] = *s.endTime
+		if endTime != nil {
+			m["endTime"] = *endTime
 		}
 		if cursor != "" {
 			m["idLessThan"] = cursor
@@ -222,10 +268,6 @@ func (s *futures_ordersHistory) fetchExecuted(ctx context.Context, limit int64, 
 			}
 		}
 		if len(rows) < ordersHistoryMaxLimit || int64(len(out)) >= limit {
-			break
-		}
-		if s.brief {
-			utils.MarkTruncated(ctx)
 			break
 		}
 		next := answ.Result.EndID

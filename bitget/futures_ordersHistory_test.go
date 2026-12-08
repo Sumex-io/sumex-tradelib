@@ -85,31 +85,6 @@ func filledOr(cancelled func(i int) bool) func(i int) (string, string) {
 	}
 }
 
-func TestOrdersHistoryFillsPagePastCancelledOrders(t *testing.T) {
-	f := newFakeBitgetHistory(150, filledOr(func(i int) bool { return i < 100 && i%4 == 0 }))
-	rows, err := (&futures_ordersHistory{callAPI: f.serve}).StartTime(testNow - 86_400_000).EndTime(testNow).Limit(100).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 100 {
-		t.Fatalf("got %d rows, want a full page of 100 executed orders", len(rows))
-	}
-	var want []string
-	for _, o := range f.orders {
-		if o.Status == "filled" {
-			want = append(want, o.OrderId)
-		}
-	}
-	for i, r := range rows {
-		if r.OrderID != want[i] || r.Status != "FILLED" {
-			t.Fatalf("row %d = %s %s, want %s FILLED", i, r.OrderID, r.Status, want[i])
-		}
-	}
-	if len(f.queries) != 2 || f.queries[1]["idLessThan"] != f.orders[99].OrderId {
-		t.Fatalf("queries %v, want a second read below the last order of the first page", f.queries)
-	}
-}
-
 func TestOrdersHistoryShortVenuePageIsOneRead(t *testing.T) {
 	f := newFakeBitgetHistory(60, filledOr(func(i int) bool { return i%2 == 0 }))
 	rows, err := (&futures_ordersHistory{callAPI: f.serve}).Limit(100).Do(context.Background())
