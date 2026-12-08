@@ -296,20 +296,6 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 		return out
 	}
 	for _, item := range in {
-
-		positionSide := ""
-		switch item.PositionIdx {
-		case 0:
-			if strings.ToUpper(item.Side) == "BUY" {
-				positionSide = "LONG"
-			} else {
-				positionSide = "SHORT"
-			}
-		case 1:
-			positionSide = "LONG"
-		case 2:
-			positionSide = "SHORT"
-		}
 		price := item.Price
 		if price == "" || price == "0" {
 			price = item.TriggerPrice
@@ -322,6 +308,27 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 		}
 		if item.StopOrderType != "" && (strings.ToLower(item.StopOrderType) == "takeprofit" || strings.ToLower(item.StopOrderType) == "partialtakeprofit") {
 			istp = true
+		}
+
+		closing := item.ReduceOnly || item.CloseOnTrigger || istp || issl
+
+		positionSide := ""
+		switch item.PositionIdx {
+		case 0:
+			// A one-way reduce-only order closes the position on the opposite side.
+			if (strings.ToUpper(item.Side) == "BUY") != closing {
+				positionSide = "LONG"
+			} else {
+				positionSide = "SHORT"
+			}
+		case 1:
+			positionSide = "LONG"
+		case 2:
+			positionSide = "SHORT"
+		}
+		var attachedTp, attachedSl string
+		if !istp && !issl {
+			attachedTp, attachedSl = utils.PriceOrEmpty(item.TakeProfit), utils.PriceOrEmpty(item.StopLoss)
 		}
 		out = append(out, entity.Futures_OrdersList{
 			Symbol:        item.Symbol,
@@ -338,6 +345,10 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 			UpdateTime:    utils.StringToInt64(item.UpdatedTime),
 			TpOrder:       istp,
 			SlOrder:       issl,
+			ReduceOnly:    closing,
+
+			TakeProfitPrice: attachedTp,
+			StopLossPrice:   attachedSl,
 		})
 	}
 	return out

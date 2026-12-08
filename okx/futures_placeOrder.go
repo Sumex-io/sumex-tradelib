@@ -25,12 +25,28 @@ type futures_placeOrder struct {
 	clientOrderID *string
 	positionSide  *entity.PositionSideType
 	marginMode    *entity.MarginModeType
-	// tpPrice       *string
-	// slPrice       *string
+	tpPrice       *string
+	slPrice       *string
 
-	reduce  *bool
-	tpOrder *bool
-	slOrder *bool
+	reduce         *bool
+	tpOrder        *bool
+	slOrder        *bool
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -133,8 +149,10 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		// ordType: conditional = one-way stop order (в т.ч. TP/SL) :contentReference[oaicite:2]{index=2}
 		m["ordType"] = "conditional"
 
-		// sz (если не передадут — биржа сама вернёт ошибку; мы не валидируем)
-		if s.size != nil {
+		// closeFraction=1 sizes the close at trigger time, so it follows later adds to the position.
+		if s.entirePosition != nil && *s.entirePosition {
+			m["closeFraction"] = "1"
+		} else if s.size != nil {
 			m["sz"] = *s.size
 		}
 
@@ -170,6 +188,16 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		// tag (brokerID)
 		if s.brokerID != "" {
 			m["tag"] = s.brokerID
+		}
+
+		if s.entirePosition != nil && *s.entirePosition && s.price != nil {
+			existing, err := s.findWholePositionAlgo(ctx, m, opts...)
+			if err != nil {
+				return res, err
+			}
+			if existing != nil {
+				return s.addLegToWholePositionAlgo(ctx, existing, isTP, *s.price, opts...)
+			}
 		}
 
 		r.SetFormParams(m)
@@ -258,24 +286,22 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["reduceOnly"] = true
 	}
 
-	// if s.tpPrice != nil || s.slPrice != nil {
-	// 	attachAlgoOrds := []orderList_attachAlgoOrds{{}}
-	// 	if s.tpPrice != nil {
-	// 		attachAlgoOrds[0].TpTriggerPx = *s.tpPrice
-	// 		attachAlgoOrds[0].TpOrdPx = "-1"
-	// 	}
-
-	// 	if s.slPrice != nil {
-	// 		attachAlgoOrds[0].SlTriggerPx = *s.slPrice
-	// 		attachAlgoOrds[0].SlOrdPx = "-1"
-	// 	}
-	// 	j, err := json.Marshal(attachAlgoOrds)
-	// 	if err != nil {
-	// 		return res, err
-	// 	}
-
-	// 	m["attachAlgoOrds"] = string(j)
-	// }
+	if s.tpPrice != nil || s.slPrice != nil {
+		attach := map[string]string{}
+		if s.tpPrice != nil {
+			attach["tpTriggerPx"] = *s.tpPrice
+			attach["tpOrdPx"] = "-1"
+		}
+		if s.slPrice != nil {
+			attach["slTriggerPx"] = *s.slPrice
+			attach["slOrdPx"] = "-1"
+		}
+		j, err := json.Marshal([]map[string]string{attach})
+		if err != nil {
+			return res, err
+		}
+		m["attachAlgoOrds"] = string(j)
+	}
 
 	if s.brokerID != "" {
 		m["tag"] = s.brokerID

@@ -29,6 +29,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -86,6 +105,22 @@ func (s *futures_placeOrder) PositionSide(positionSide entity.PositionSideType) 
 	return s
 }
 
+// WeEx takes only LONG or SHORT, also on a one-way account, so BOTH becomes the side the order opens or closes.
+func (s *futures_placeOrder) weexPositionSide() string {
+	positionSide := ""
+	if s.positionSide != nil {
+		positionSide = strings.ToUpper(string(*s.positionSide))
+	}
+	if positionSide == "LONG" || positionSide == "SHORT" || s.side == nil {
+		return positionSide
+	}
+	closing := s.reduce != nil && *s.reduce || s.tpOrder != nil && *s.tpOrder || s.slOrder != nil && *s.slOrder
+	if buy := strings.ToUpper(string(*s.side)) == "BUY"; buy != closing {
+		return "LONG"
+	}
+	return "SHORT"
+}
+
 func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
 	if s.tpOrder != nil && *s.tpOrder && s.slOrder != nil && *s.slOrder {
 		return res, errors.New("TpOrder and SlOrder cannot both be true")
@@ -115,8 +150,8 @@ func (s *futures_placeOrder) doNormalOrder(ctx context.Context, opts ...utils.Re
 		m["side"] = strings.ToUpper(string(*s.side))
 	}
 
-	if s.positionSide != nil {
-		m["positionSide"] = strings.ToUpper(string(*s.positionSide))
+	if positionSide := s.weexPositionSide(); positionSide != "" {
+		m["positionSide"] = positionSide
 	}
 
 	if s.orderType != nil {
@@ -146,6 +181,13 @@ func (s *futures_placeOrder) doNormalOrder(ctx context.Context, opts ...utils.Re
 
 	if s.orderType != nil && strings.ToUpper(string(*s.orderType)) == "LIMIT" {
 		m["timeInForce"] = "GTC"
+	}
+
+	if s.tpPrice != nil {
+		m["tpTriggerPrice"] = *s.tpPrice
+	}
+	if s.slPrice != nil {
+		m["slTriggerPrice"] = *s.slPrice
 	}
 
 	r.SetFormParams(m)
@@ -178,7 +220,8 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 	if s.symbol == nil || *s.symbol == "" {
 		return res, errors.New("symbol is required")
 	}
-	if s.positionSide == nil {
+	positionSide := s.weexPositionSide()
+	if positionSide == "" {
 		return res, errors.New("position side is required")
 	}
 	if s.price == nil || *s.price == "" {
@@ -200,16 +243,20 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 		planType = "TAKE_PROFIT"
 	}
 
+	clientAlgoID := resolveClientOrderID(s.brokerID, *s.clientOrderID)
+
 	m := utils.Params{
 		"symbol":       *s.symbol,
-		"clientAlgoId": *s.clientOrderID,
+		"clientAlgoId": clientAlgoID,
 		"planType":     planType,
 		"triggerPrice": *s.price,
-		"positionSide": strings.ToUpper(string(*s.positionSide)),
+		"positionSide": positionSide,
 	}
 
 	// Without a quantity WeEx sets the TP/SL on the whole position; any quantity, even the full size, makes it partial.
-	if s.size != nil && *s.size != "" {
+	if s.entirePosition != nil && *s.entirePosition {
+		m["closePosition"] = true
+	} else if s.size != nil && *s.size != "" {
 		m["quantity"] = *s.size
 	}
 
@@ -242,7 +289,7 @@ func (s *futures_placeOrder) doAlgoOrder(ctx context.Context, opts ...utils.Requ
 
 	return s.convert.convertPlaceOrder(futures_placeOrder_Response{
 		OrderId:       answ[0].OrderId.String(),
-		ClientOrderId: *s.clientOrderID,
+		ClientOrderId: clientAlgoID,
 		Success:       true,
 	}), nil
 }

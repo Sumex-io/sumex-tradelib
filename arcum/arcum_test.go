@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 )
@@ -394,7 +395,8 @@ func TestBalanceKeepsUSDCRowWithoutUSDCHolding(t *testing.T) {
 	}
 	want := []entity.FuturesBalance{
 		{Asset: "USDC", Balance: "0", Equity: "-100", Available: "5000", UnrealizedProfit: "-100"},
-		{Asset: "ETH", Balance: "2", Equity: "2", Available: "2", UnrealizedProfit: "0"},
+		// 5000 free of the 6100 the ETH is worth once the USDC loss is taken out.
+		{Asset: "ETH", Balance: "2", Equity: "2", Available: "1.639344262295081967", UnrealizedProfit: "0"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
@@ -445,8 +447,37 @@ func TestOrderListMergesRegularAndTpSlOrders(t *testing.T) {
 	}
 }
 
+func TestPendingBracketEntryCarriesItsTpSl(t *testing.T) {
+	f, c := newFakePerpAPI(t)
+	f.on("GET /v1/orders", 200, `{"rows":[],"meta":{"total":0}}`)
+	f.on("GET /v1/algo-orders", 200, `{"rows":[
+		{"algo_order_id":71289596,"client_order_id":"sumexW","root_algo_order_id":71289596,"symbol":"PERP_DOGE_USDC","algo_type":"BRACKET","side":"BUY","quantity":222,"is_triggered":false,"type":"LIMIT","algo_status":"NEW","price":0.05145,"created_time":1,"updated_time":2,"child_orders":[
+			{"algo_order_id":71289597,"root_algo_order_id":71289596,"algo_type":"POSITIONAL_TP_SL","side":"SELL","quantity":0,"is_triggered":false,"is_activated":false,"child_orders":[
+				{"algo_order_id":71289598,"algo_type":"TAKE_PROFIT","side":"SELL","trigger_price":0.05686,"type":"CLOSE_POSITION","is_triggered":false,"is_activated":false},
+				{"algo_order_id":71289599,"algo_type":"STOP_LOSS","side":"SELL","trigger_price":0.05009,"type":"CLOSE_POSITION","is_triggered":false,"is_activated":false}
+			]}
+		]},
+		{"algo_order_id":500,"symbol":"PERP_DOGE_USDC","algo_type":"BRACKET","side":"BUY","quantity":100,"is_triggered":false,"type":"LIMIT","algo_status":"NEW","price":0.05,"child_orders":[]}
+	]}`)
+
+	got, err := c.NewGetOrderList().Do(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d rows, want 2: %+v", len(got), got)
+	}
+	if got[0].TakeProfitPrice != "0.05686" || got[0].StopLossPrice != "0.05009" || got[0].Price != "0.05145" || got[0].TpOrder || got[0].SlOrder {
+		t.Errorf("bracket with legs = %+v", got[0])
+	}
+	if got[1].TakeProfitPrice != "" || got[1].StopLossPrice != "" {
+		t.Errorf("bracket without legs = %+v", got[1])
+	}
+}
+
 func TestOrdersHistory(t *testing.T) {
 	f, c := newFakePerpAPI(t)
+	f.on("GET /v1/algo-orders", 200, `{"rows":[]}`)
 	f.on("GET /v1/orders", 200, `{"rows":[
 		{"order_id":101,"client_order_id":"arcumABC","symbol":"PERP_BTC_USDC","side":"SELL","type":"MARKET","status":"FILLED","price":null,"quantity":0.01,"executed":0.01,"total_executed_quantity":0.01,"average_executed_price":61000.5,"total_fee":0.3,"fee_asset":"USDC","created_time":1,"updated_time":2,"reduce_only":true,"margin_mode":"ISOLATED"}
 	],"meta":{"total":1}}`)
@@ -654,7 +685,8 @@ func TestPlaceMarketReduceOnlyOmitsPrice(t *testing.T) {
 
 func TestPlaceTakeProfitIsSingleLegTpSl(t *testing.T) {
 	f, c := newFakePerpAPI(t)
-	f.on("POST /v1/algo-orders", 201, `{"order_id":900,"client_order_id":"arcumTPabc","algo_type":"TP_SL","quantity":0.02}`)
+	// Live shape: the root first in rows, then its legs.
+	f.on("POST /v1/algo-orders", 201, `{"rows":[{"order_id":900,"client_order_id":"arcumTPabc","algo_type":"TP_SL","order_quantity":0.02},{"order_id":901,"client_order_id":null,"algo_type":"TAKE_PROFIT","order_quantity":0.02}]}`)
 
 	// The platform's set-TP path: orderType LIMIT, the trigger level in price, no tpPrice.
 	got, err := c.NewPlaceOrder().Symbol("PERP_BTC_USDC").Side("SELL").OrderType("LIMIT").Size("0.02").Price("72000").ClientOrderID("arcumTPabc").TpOrder(true).Do(ctx)
@@ -780,7 +812,7 @@ func TestAmendOrderRefusals(t *testing.T) {
 
 func TestPlaceOrderWithTpSlIsBracket(t *testing.T) {
 	f, c := newFakePerpAPI(t)
-	f.on("POST /v1/algo-orders", 201, `{"order_id":800,"client_order_id":"arcumBR","algo_type":"BRACKET","quantity":0.01}`)
+	f.on("POST /v1/algo-orders", 201, `{"rows":[{"order_id":800,"client_order_id":"arcumBR","algo_type":"BRACKET","order_quantity":0.01},{"order_id":801,"client_order_id":null,"algo_type":"POSITIONAL_TP_SL","order_quantity":0}]}`)
 
 	got, err := c.NewPlaceOrder().Symbol("PERP_BTC_USDC").Side("BUY").OrderType("LIMIT").Size("0.01").Price("60000").TpPrice("70000").SlPrice("55000").ClientOrderID("arcumBR").MarginMode("cross").Do(ctx)
 	if err != nil {
@@ -1002,5 +1034,292 @@ func TestDecimalHelpers(t *testing.T) {
 	}
 	if got := unrealizedPnl("-2", "90", "100"); got != "20" {
 		t.Errorf("short unrealized = %s", got)
+	}
+}
+
+func TestRateLimitedRequestIsSentAgainAfterThePause(t *testing.T) {
+	f, c := newFakePerpAPI(t)
+	calls := 0
+	f.routes["POST /v1/algo-orders"] = func() (int, string) {
+		calls++
+		if calls == 1 {
+			return 429, `{"message":"You have exceeded the rate limit. Please try again in 1 seconds.","code":"ORDERLY_ERROR"}`
+		}
+		return 201, `{"rows":[{"order_id":902,"client_order_id":"arcumSL","algo_type":"TP_SL","order_quantity":0.02}]}`
+	}
+	started := time.Now()
+	got, err := c.NewPlaceOrder().Symbol("PERP_BTC_USDC").Side("SELL").OrderType("LIMIT").Size("0.02").Price("60000").ClientOrderID("arcumSL").SlOrder(true).Do(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || got[0].OrderID != "902" {
+		t.Fatalf("calls = %d, got %+v", calls, got)
+	}
+	if time.Since(started) < time.Second {
+		t.Errorf("retried before the pause the exchange asked for")
+	}
+}
+
+func TestRateLimitGivesUpAfterTwoRetries(t *testing.T) {
+	f, c := newFakePerpAPI(t)
+	f.on("GET /v1/positions", 429, `{"message":"You have exceeded the rate limit. Please try again in 1 seconds.","code":"ORDERLY_ERROR"}`)
+	if _, err := c.NewGetPositions().Do(ctx); !isAPIErrorCode(err, 429, "ORDERLY_ERROR") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := len(f.requests); n != 3 {
+		t.Fatalf("requests = %d, want 1 + 2 retries", n)
+	}
+}
+
+func TestRetryAfterReadsTheHint(t *testing.T) {
+	for msg, want := range map[string]time.Duration{
+		"Please try again in 2 seconds.":  2 * time.Second,
+		"Please try again in 1 seconds.":  time.Second,
+		"slow down":                       time.Second,
+		"Please try again in 60 seconds.": time.Second,
+	} {
+		if got := retryAfter(msg); got != want {
+			t.Errorf("retryAfter(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
+
+// ===============LIVE QA FIXES (run 2026-12-03-135608)=================
+
+func TestBalanceOtherTokenAvailableIsWhatFreeCollateralBacks(t *testing.T) {
+	cases := []struct {
+		name, holdings, positions, want string
+	}{
+		// F1: USDT collateral, flat, an unsettled USDC loss of 1.
+		{"loss owed", `[{"token":"USDT","holding":25}]`,
+			`{"free_collateral":24,"total_collateral_value":24,"rows":[{"symbol":"PERP_DOGE_USDC","position_qty":0,"unsettled_pnl":-1,"mark_price":0.055,"average_open_price":0}]}`, "24"},
+		// F6: margin in use shrinks it, and it comes back once the position closes.
+		{"margin in use", `[{"token":"USDT","holding":25}]`,
+			`{"free_collateral":19,"total_collateral_value":24,"rows":[{"symbol":"PERP_DOGE_USDC","position_qty":442,"unsettled_pnl":-1,"mark_price":0.055,"average_open_price":0.055}]}`, "19"},
+		{"usdc covers margin", `[{"token":"USDC","holding":100},{"token":"USDT","holding":25}]`,
+			`{"free_collateral":120,"total_collateral_value":125,"rows":[]}`, "25"},
+		{"isolated pnl is not cross collateral", `[{"token":"USDT","holding":10}]`,
+			`{"free_collateral":8,"total_collateral_value":10,"rows":[{"symbol":"PERP_DOGE_USDC","position_qty":1,"unsettled_pnl":-5,"margin_mode":"ISOLATED","margin":3,"mark_price":1,"average_open_price":1}]}`, "8"},
+		{"nothing free", `[{"token":"USDT","holding":25}]`,
+			`{"free_collateral":-2,"total_collateral_value":3,"rows":[{"symbol":"PERP_DOGE_USDC","position_qty":0,"unsettled_pnl":-22,"mark_price":1,"average_open_price":0}]}`, "0"},
+		{"figures missing", `[{"token":"USDT","holding":25}]`, `{"rows":[]}`, "25"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := toBalance(mustHoldings(t, tc.holdings), mustPositions(t, tc.positions))
+			var usdt *entity.FuturesBalance
+			for i := range got {
+				if got[i].Asset == "USDT" {
+					usdt = &got[i]
+				}
+			}
+			if usdt == nil || usdt.Available != tc.want || usdt.Balance != usdt.Equity {
+				t.Errorf("USDT row = %+v, want Available %s", usdt, tc.want)
+			}
+		})
+	}
+}
+
+func mustHoldings(t *testing.T, rows string) holdingsResponse {
+	t.Helper()
+	var h holdingsResponse
+	if err := json.Unmarshal([]byte(`{"holding":`+rows+`}`), &h); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func mustPositions(t *testing.T, body string) positionsResponse {
+	t.Helper()
+	var p positionsResponse
+	if err := json.Unmarshal([]byte(body), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Live shapes: a filled bracket whose group is listed again as its own root, a TP that fired from
+// it, a TP_SL cancelled before firing and a cancelled stop order.
+const completedAlgoOrders = `{"rows":[
+	{"algo_order_id":71290892,"root_algo_order_id":71290892,"client_order_id":"sumex3x2ekBxOIB","symbol":"PERP_DOGE_USDC","algo_type":"BRACKET","side":"BUY","type":"LIMIT","price":0.05549,"quantity":221,"is_triggered":true,"algo_status":"FILLED","total_executed_quantity":221,"average_executed_price":0.05539,"total_fee":0.004897,"fee_asset":"USDC","margin_mode":"CROSS","created_time":1796307013000,"updated_time":1796307015404,"child_orders":[
+		{"algo_order_id":71290893,"root_algo_order_id":71290892,"algo_type":"POSITIONAL_TP_SL","side":"SELL","quantity":0,"is_triggered":false,"algo_status":"FILLED","child_orders":[
+			{"algo_order_id":71290894,"algo_type":"TAKE_PROFIT","side":"SELL","type":"CLOSE_POSITION","trigger_price":0.05717,"quantity":0,"is_triggered":true,"algo_status":"FILLED","total_executed_quantity":221,"average_executed_price":0.05718,"total_fee":0.005,"fee_asset":"USDC","created_time":1796307013000,"trigger_time":1796307300000},
+			{"algo_order_id":71290895,"algo_type":"STOP_LOSS","side":"SELL","type":"CLOSE_POSITION","trigger_price":0.05384,"is_triggered":false,"algo_status":"CANCELLED","created_time":1796307013000}
+		]}
+	]},
+	{"algo_order_id":71290893,"root_algo_order_id":71290893,"symbol":"PERP_DOGE_USDC","algo_type":"POSITIONAL_TP_SL","side":"SELL","quantity":0,"is_triggered":false,"algo_status":"FILLED","created_time":1796307015222,"child_orders":[
+		{"algo_order_id":71290894,"algo_type":"TAKE_PROFIT","side":"SELL","type":"CLOSE_POSITION","trigger_price":0.05717,"quantity":0,"is_triggered":true,"algo_status":"FILLED","total_executed_quantity":221,"average_executed_price":0.05718,"created_time":1796307015222,"trigger_time":1796307300000}
+	]},
+	{"algo_order_id":71290855,"root_algo_order_id":71290855,"client_order_id":"sumexTP","symbol":"PERP_DOGE_USDC","algo_type":"TP_SL","quantity":221,"is_triggered":false,"algo_status":"CANCELLED","created_time":1796306857000,"child_orders":[
+		{"algo_order_id":71290856,"algo_type":"TAKE_PROFIT","side":"SELL","type":"MARKET","trigger_price":0.05807,"is_triggered":false,"algo_status":"CANCELLED"}
+	]},
+	{"algo_order_id":500,"symbol":"PERP_DOGE_USDC","algo_type":"STOP","side":"SELL","type":"MARKET","trigger_price":0.05,"quantity":10,"reduce_only":true,"is_triggered":false,"algo_status":"CANCELLED","created_time":1796306000000}
+]}`
+
+func TestOrdersHistoryListsWhatAlgoOrdersPlaced(t *testing.T) {
+	f, c := newFakePerpAPI(t)
+	f.on("GET /v1/orders", 200, `{"rows":[
+		{"order_id":10000000320,"client_order_id":"sumexA","symbol":"PERP_DOGE_USDC","side":"BUY","type":"MARKET","status":"FILLED","quantity":442,"executed":442,"created_time":1796307007009,"updated_time":1796307007223}
+	]}`)
+	f.on("GET /v1/algo-orders", 200, completedAlgoOrders)
+
+	got, err := c.NewOrdersHistory().Symbol("PERP_DOGE_USDC").StartTime(1).EndTime(2).Limit(100).Do(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		id, typ, side, posSide, size, executed, price, execPrice, status string
+		tp, sl                                                           bool
+		created                                                          int64
+	}
+	var rows []row
+	for _, o := range got {
+		rows = append(rows, row{o.OrderID, o.Type, o.Side, o.PositionSide, o.PositionSize, o.ExecutedSize, o.Price, o.ExecutedPrice, o.Status, o.TpOrder, o.SlOrder, o.CreateTime})
+	}
+	want := []row{
+		{"71290893", "TAKE_PROFIT_MARKET", "SELL", "LONG", "221", "221", "0.05717", "0.05718", "FILLED", true, false, 1796307300000},
+		// F24: the entry under the id placeOrder returned.
+		{"algo-71290892", "LIMIT", "BUY", "LONG", "221", "221", "0.05549", "0.05539", "FILLED", false, false, 1796307013000},
+		{"10000000320", "MARKET", "BUY", "LONG", "442", "442", "", "", "FILLED", false, false, 1796307007009},
+		{"algo-500", "STOP_MARKET", "SELL", "LONG", "10", "", "0.05", "", "CANCELLED", false, false, 1796306000000},
+	}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("rows\n got %+v\nwant %+v", rows, want)
+	}
+	if r := f.only(t, "GET", "/v1/algo-orders"); r.uri != "/v1/algo-orders?end_t=2&size=100&start_t=1&status=COMPLETED&symbol=PERP_DOGE_USDC" {
+		t.Errorf("uri = %s", r.uri)
+	}
+
+	short, err := c.NewOrdersHistory().Symbol("PERP_DOGE_USDC").Limit(2).Do(ctx)
+	if err != nil || len(short) != 2 || short[0].OrderID != "71290893" || short[1].OrderID != "algo-71290892" {
+		t.Errorf("limit 2 = %+v %v", short, err)
+	}
+}
+
+// openPositional is a POSITIONAL_TP_SL already on the position, as GET /v1/algo-orders lists it.
+func openPositional(legs ...string) string {
+	return `{"rows":[{"algo_order_id":700,"root_algo_order_id":700,"symbol":"PERP_DOGE_USDC","algo_type":"POSITIONAL_TP_SL","side":"SELL","quantity":0,"is_triggered":false,"is_activated":true,"algo_status":"NEW","margin_mode":"CROSS","child_orders":[` + strings.Join(legs, ",") + `]}]}`
+}
+
+const (
+	openTPLeg = `{"algo_order_id":701,"algo_type":"TAKE_PROFIT","side":"SELL","type":"CLOSE_POSITION","trigger_price":0.05825,"is_triggered":false,"is_activated":true}`
+	openSLLeg = `{"algo_order_id":702,"algo_type":"STOP_LOSS","side":"SELL","type":"CLOSE_POSITION","trigger_price":0.0527,"is_triggered":false,"is_activated":true}`
+)
+
+func TestPlaceWholePositionTpSl(t *testing.T) {
+	cases := []struct {
+		name, open string
+		sl         bool
+		postFails  bool
+		wantDelete bool
+		wantPosts  []string
+	}{
+		{name: "first leg", open: `{"rows":[]}`,
+			wantPosts: []string{`{"algo_type":"POSITIONAL_TP_SL","child_orders":[{"algo_type":"TAKE_PROFIT","side":"SELL","trigger_price":0.05807,"type":"CLOSE_POSITION"}],"client_order_id":"sumexTP","margin_mode":"CROSS","symbol":"PERP_DOGE_USDC"}`}},
+		{name: "sl joins the open tp", open: openPositional(openTPLeg), sl: true, wantDelete: true,
+			wantPosts: []string{`{"algo_type":"POSITIONAL_TP_SL","child_orders":[{"algo_type":"STOP_LOSS","side":"SELL","trigger_price":0.05807,"type":"CLOSE_POSITION"},{"algo_type":"TAKE_PROFIT","side":"SELL","trigger_price":0.05825,"type":"CLOSE_POSITION"}],"client_order_id":"sumexTP","margin_mode":"CROSS","symbol":"PERP_DOGE_USDC"}`}},
+		{name: "tp replaces the open tp, keeps the sl", open: openPositional(openTPLeg, openSLLeg), wantDelete: true,
+			wantPosts: []string{`{"algo_type":"POSITIONAL_TP_SL","child_orders":[{"algo_type":"TAKE_PROFIT","side":"SELL","trigger_price":0.05807,"type":"CLOSE_POSITION"},{"algo_type":"STOP_LOSS","side":"SELL","trigger_price":0.0527,"type":"CLOSE_POSITION"}],"client_order_id":"sumexTP","margin_mode":"CROSS","symbol":"PERP_DOGE_USDC"}`}},
+		{name: "refused: the open one is put back", open: openPositional(openSLLeg), postFails: true, wantDelete: true,
+			wantPosts: []string{
+				`{"algo_type":"POSITIONAL_TP_SL","child_orders":[{"algo_type":"TAKE_PROFIT","side":"SELL","trigger_price":0.05807,"type":"CLOSE_POSITION"},{"algo_type":"STOP_LOSS","side":"SELL","trigger_price":0.0527,"type":"CLOSE_POSITION"}],"client_order_id":"sumexTP","margin_mode":"CROSS","symbol":"PERP_DOGE_USDC"}`,
+				`{"algo_type":"POSITIONAL_TP_SL","child_orders":[{"algo_type":"STOP_LOSS","side":"SELL","trigger_price":0.0527,"type":"CLOSE_POSITION"}],"margin_mode":"CROSS","symbol":"PERP_DOGE_USDC"}`,
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newFakePerpAPI(t)
+			f.on("GET /v1/algo-orders", 200, tc.open)
+			f.on("DELETE /v1/algo-orders/700", 200, `{"status":"CANCEL_SENT"}`)
+			posts := 0
+			f.routes["POST /v1/algo-orders"] = func() (int, string) {
+				posts++
+				if tc.postFails && posts == 1 {
+					return 400, `{"code":"ORDERLY_ERROR","message":"The trigger price 0.05807 of TAKE_PROFIT with side SELL must greater than the current price."}`
+				}
+				return 201, `{"rows":[{"order_id":710,"client_order_id":"sumexTP","algo_type":"POSITIONAL_TP_SL","order_quantity":0}]}`
+			}
+			// The platform's whole-position set-TP: LIMIT, the level in price, a size it ignores.
+			b := c.NewPlaceOrder().Symbol("PERP_DOGE_USDC").Side("SELL").OrderType("LIMIT").Size("").Price("0.05807").ClientOrderID("sumexTP").MarginMode("CROSS").EntirePosition(true)
+			if tc.sl {
+				b.SlOrder(true)
+			} else {
+				b.TpOrder(true)
+			}
+			got, err := b.Do(ctx)
+			if tc.postFails {
+				if err == nil || !strings.Contains(err.Error(), "must greater") {
+					t.Fatalf("want perp-api's refusal, got %+v %v", got, err)
+				}
+			} else if err != nil || got[0].OrderID != "710" {
+				t.Fatalf("got %+v %v", got, err)
+			}
+			var bodies []string
+			deleted := false
+			for _, r := range f.requests {
+				switch {
+				case r.method == "POST":
+					bodies = append(bodies, r.body)
+				case r.method == "DELETE":
+					deleted = true
+					if len(bodies) > 0 {
+						t.Error("the open order must be cancelled before the new one is placed")
+					}
+				}
+			}
+			if deleted != tc.wantDelete || !reflect.DeepEqual(bodies, tc.wantPosts) {
+				t.Errorf("deleted %v, posts\n got %v\nwant %v", deleted, bodies, tc.wantPosts)
+			}
+		})
+	}
+}
+
+func TestCancelOneLegKeepsTheOther(t *testing.T) {
+	cases := []struct {
+		name, order string
+		tp, sl      bool
+		wantGet     bool
+		wantPost    string
+	}{
+		// F24 / N-04: cancelling the TP of a bracket's position TP/SL left no SL.
+		{name: "position tp/sl, cancel tp", order: `{"algo_order_id":700,"root_algo_order_id":700,"symbol":"PERP_DOGE_USDC","algo_type":"POSITIONAL_TP_SL","side":"SELL","margin_mode":"CROSS","child_orders":[` + openTPLeg + `,` + openSLLeg + `]}`, tp: true, wantGet: true,
+			wantPost: `{"algo_type":"POSITIONAL_TP_SL","child_orders":[{"algo_type":"STOP_LOSS","side":"SELL","trigger_price":0.0527,"type":"CLOSE_POSITION"}],"margin_mode":"CROSS","symbol":"PERP_DOGE_USDC"}`},
+		{name: "sized tp/sl, cancel sl", order: strings.Replace(twoLegTpSl, `"algo_order_id":900,`, `"algo_order_id":700,`, 1), sl: true, wantGet: true,
+			wantPost: `{"algo_type":"TP_SL","child_orders":[{"algo_type":"TAKE_PROFIT","side":"SELL","trigger_price":72000,"type":"MARKET"}],"quantity":0.02,"symbol":"PERP_BTC_USDC"}`},
+		{name: "single leg", order: `{"algo_order_id":700,"symbol":"PERP_DOGE_USDC","algo_type":"POSITIONAL_TP_SL","side":"SELL","child_orders":[` + openTPLeg + `]}`, tp: true, wantGet: true},
+		{name: "no leg named", order: `{}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newFakePerpAPI(t)
+			f.on("GET /v1/algo-orders/700", 200, tc.order)
+			f.on("DELETE /v1/algo-orders/700", 200, `{"status":"CANCEL_SENT"}`)
+			f.on("POST /v1/algo-orders", 201, `{"rows":[{"order_id":720}]}`)
+			var order algoOrderRow
+			_ = json.Unmarshal([]byte(tc.order), &order)
+			symbol := order.Symbol
+			if symbol == "" {
+				symbol = "PERP_DOGE_USDC"
+			}
+			got, err := c.NewCancelOrder().Symbol(symbol).OrderID("700").TpSl(true).TpOrder(tc.tp).SlOrder(tc.sl).Do(ctx)
+			if err != nil || got[0].OrderID != "700" {
+				t.Fatalf("got %+v %v", got, err)
+			}
+			var gets, deletes int
+			post := ""
+			for _, r := range f.requests {
+				switch r.method {
+				case "GET":
+					gets++
+				case "DELETE":
+					deletes++
+				case "POST":
+					post = r.body
+				}
+			}
+			if (gets == 1) != tc.wantGet || deletes != 1 || post != tc.wantPost {
+				t.Errorf("gets %d deletes %d post\n got %s\nwant %s", gets, deletes, post, tc.wantPost)
+			}
+		})
 	}
 }

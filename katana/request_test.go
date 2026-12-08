@@ -593,3 +593,35 @@ func common0xToBytes(t *testing.T, s string) []byte {
 	}
 	return b
 }
+
+// A retried signed read must carry a new nonce and the matching signature: Katana rejects a reused nonce.
+func TestRetriedReadGetsAFreshNonceAndSignature(t *testing.T) {
+	var nonces []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nonces = append(nonces, r.URL.Query().Get("nonce"))
+		if got, want := r.Header.Get("KP-HMAC-SIGNATURE"), referenceHMAC("topsecret", r.URL.RawQuery); got != want {
+			t.Errorf("attempt %d: signature %s does not match query %q", len(nonces), got, r.URL.RawQuery)
+		}
+		if r.Header.Get("KP-API-KEY") != "key" {
+			t.Errorf("attempt %d: api key header missing", len(nonces))
+		}
+		if len(nonces) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+
+	c := NewFuturesClient("key", "topsecret", "")
+	c.BaseURL = server.URL
+	nonce, _, _ := newNonce()
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/v1/orders", SecType: utils.SecTypeSigned}
+	r.SetParams(utils.Params{"nonce": nonce, "wallet": "0xabc"})
+	if _, _, err := c.callAPI(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	if len(nonces) != 2 || nonces[0] != nonce || nonces[1] == nonce || nonces[1] == "" {
+		t.Fatalf("nonces sent = %v, want the original then a fresh one", nonces)
+	}
+}

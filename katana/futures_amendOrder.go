@@ -1,10 +1,12 @@
 package katana
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 
@@ -121,7 +123,7 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 // all. It makes no network call — newNonce() is pure.
 //
 // Everything the amend request cannot express is carried from the original order: market, side,
-// quantity, reduceOnly, trigger fields, timeInForce and selfTradePrevention. Market and side are
+// open quantity, reduceOnly, trigger fields, timeInForce and selfTradePrevention. Market and side are
 // additionally cross-checked against the caller's values, so a stale UI row cannot cancel a resting
 // BUY and place a SELL in its place on what the user experienced as a price edit.
 func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, original katanaOrder) (resolvedOrder, error) {
@@ -130,7 +132,7 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 	}
 
 	// Side and NewSize are optional and a chart's drag-to-amend sends neither, so both default from
-	// the original. NewSize is deliberately not cross-checked — changing the size is the point of
+	// the original (the size to what is still open of it). NewSize is deliberately not cross-checked — changing the size is the point of
 	// supplying it.
 	originalSideCode, originalSideName, err := resolveOrderSide(original.Side)
 	if err != nil {
@@ -148,11 +150,7 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		sideCode, sideName = requestedCode, requestedName
 	}
 
-	quantitySource, quantityLabel := original.OriginalQuantity, "originalQuantity"
-	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
-		quantitySource, quantityLabel = *s.newSize, "newSize"
-	}
-	quantity, err := formatMoneyField(quantityLabel, quantitySource)
+	quantity, err := s.replacementQuantity(orderID, original)
 	if err != nil {
 		return resolvedOrder{}, err
 	}
@@ -208,7 +206,7 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		if err != nil {
 			return resolvedOrder{}, err
 		}
-		clientOrderID = generated
+		clientOrderID = amendClientOrderID(s.brokerID, original.ClientOrderId, generated)
 	}
 	clientOrderID = resolveClientOrderID(s.brokerID, clientOrderID)
 
@@ -232,6 +230,62 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 		SelfTradePreventionOnWire: selfTradePreventionOnWire,
 		ClientOrderID:             clientOrderID,
 	}, nil
+}
+
+// replacementQuantity is newSize, or without one what is still open of the order: re-placing originalQuantity would buy its filled part again.
+func (s *futures_amendOrder) replacementQuantity(orderID string, original katanaOrder) (string, error) {
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		return formatMoneyField("newSize", *s.newSize)
+	}
+	total, err := parsePositiveDecimal(original.OriginalQuantity, "originalQuantity")
+	if err != nil {
+		return "", err
+	}
+	executed := new(big.Float)
+	if strings.TrimSpace(original.ExecutedQuantity) != "" {
+		if executed, err = parseBigFloat(original.ExecutedQuantity); err != nil {
+			return "", err
+		}
+	}
+	rest := new(big.Float).SetPrec(bigPrec).Sub(total, executed)
+	if rest.Sign() <= 0 {
+		return "", fmt.Errorf("katana: amendOrder: order %s has no open quantity left to keep, pass newSize", orderID)
+	}
+	return formatDecimal8(rest), nil
+}
+
+const amendSuffixLen = 8
+
+// amendClientOrderID keeps the caller part of the id and swaps a unique tail: Katana rejects a reused id
+func amendClientOrderID(brokerID, original, nonce string) string {
+	suffix := strings.ReplaceAll(nonce, "-", "")
+	if len(suffix) > amendSuffixLen {
+		suffix = suffix[:amendSuffixLen]
+	}
+	base := strings.TrimPrefix(strings.TrimSpace(original), strings.TrimSpace(brokerID))
+	if base == "" {
+		return nonce
+	}
+	if i := len(base) - amendSuffixLen - 1; i >= 0 && base[i] == '-' && isLowerHex(base[i+1:]) {
+		base = base[:i]
+	}
+	room := maxClientOrderIDBytes - len(strings.TrimSpace(brokerID)) - amendSuffixLen - 1
+	if room <= 0 {
+		return nonce
+	}
+	if len(base) > room {
+		base = base[:room]
+	}
+	return base + "-" + suffix
+}
+
+func isLowerHex(s string) bool {
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // An amend supplies a new size/price but never a new base type, so the replacement is always LIMIT
@@ -271,8 +325,8 @@ func fetchOrderByID(
 		return katanaOrder{}, err
 	}
 
-	var raw []katanaOrder
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeOrderByIDResponse(data)
+	if err != nil {
 		return katanaOrder{}, err
 	}
 	if len(raw) == 0 {
@@ -282,6 +336,26 @@ func fetchOrderByID(
 		return katanaOrder{}, fmt.Errorf("katana: GET /v1/orders?orderId=%s returned %d rows, want at most 1", orderID, len(raw))
 	}
 	return raw[0], nil
+}
+
+// decodeOrderByIDResponse accepts both the single object Katana returns for ?orderId= and an array.
+func decodeOrderByIDResponse(data []byte) ([]katanaOrder, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var single katanaOrder
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(single.OrderId) == "" {
+			return nil, nil
+		}
+		return []katanaOrder{single}, nil
+	}
+	var raw []katanaOrder
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 // resolveTriggerType is the wire-string-to-enum direction, used by amendOrder to carry an original

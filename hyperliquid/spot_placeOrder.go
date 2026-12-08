@@ -334,7 +334,8 @@ func (s *spotOrderStatus) UnmarshalJSON(b []byte) error {
 		if err := json.Unmarshal(b, &v); err != nil {
 			return err
 		}
-		if strings.EqualFold(strings.TrimSpace(v), "success") {
+		// Grouped TP/SL legs report a waiting state instead of an oid.
+		if t := strings.TrimSpace(v); strings.EqualFold(t, "success") || t == "waitingForFill" || t == "waitingForTrigger" {
 			s.Success = true
 			return nil
 		}
@@ -577,8 +578,10 @@ func decimalsFromTick(tick string) int {
 
 func ratToFixedTrim(x *big.Rat, decimals int) string {
 	s := x.FloatString(decimals)
-	s = strings.TrimRight(s, "0")
-	s = strings.TrimRight(s, ".")
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
 	if s == "" {
 		return "0"
 	}

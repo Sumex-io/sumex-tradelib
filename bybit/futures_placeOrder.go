@@ -31,6 +31,8 @@ type futures_placeOrder struct {
 
 	tpPrice *string
 	slPrice *string
+
+	entirePosition *bool
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -105,6 +107,11 @@ func (s *futures_placeOrder) HedgeMode(hedgeMode bool) *futures_placeOrder {
 	return s
 }
 
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
+}
+
 func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
 	r := &utils.Request{
 		Method:   http.MethodPost,
@@ -163,7 +170,8 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 
 		// частичный TP/SL: если size задан — пробуем передать tpSize/slSize
-		if s.size != nil {
+		// Full mode is the position's own TP/SL and closes whatever size is open at trigger time.
+		if s.size != nil && (s.entirePosition == nil || !*s.entirePosition) {
 			if isTP {
 				m["tpSize"] = *s.size
 			} else {

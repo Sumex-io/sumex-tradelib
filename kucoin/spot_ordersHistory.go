@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -45,23 +46,47 @@ func (s *spot_ordersHistory) Page(page int64) *spot_ordersHistory {
 	return s
 }
 
+const (
+	spotFillsPageSize = 500
+	spotFillsMaxPages = 20
+)
+
+// fills fold into orders, so the venue's pages are read to the end before limit and page apply to the orders
 func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Spot_OrdersHistory, err error) {
+	var fills []spot_ordersHistory_Response
+	for page := 1; ; page++ {
+		items, err := s.readFills(ctx, page, opts...)
+		if err != nil {
+			return res, err
+		}
+		fills = append(fills, items...)
+		if len(items) < spotFillsPageSize {
+			break
+		}
+		if page == spotFillsMaxPages {
+			utils.MarkTruncated(ctx)
+			break
+		}
+	}
+	orders := s.convert.convertOrdersHistory(fills)
+	sort.SliceStable(orders, func(i, j int) bool { return orders[i].CreateTime > orders[j].CreateTime })
+	// a time cursor would cut an order whose fills straddle its boundary, so without a page every order of the window comes back
+	if s.page == nil {
+		return orders, nil
+	}
+	return paginateSpotOrdersHistory(orders, s.limit, s.page), nil
+}
+
+func (s *spot_ordersHistory) readFills(ctx context.Context, page int, opts ...utils.RequestOption) ([]spot_ordersHistory_Response, error) {
 	r := &utils.Request{
 		Method:   http.MethodGet,
 		Endpoint: "/api/v1/fills",
 		SecType:  utils.SecTypeSigned,
 	}
 
-	m := utils.Params{}
-
+	m := utils.Params{"pageSize": spotFillsPageSize, "currentPage": page}
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
-	}
-	if s.limit != nil && *s.limit > 0 {
-		m["pageSize"] = *s.limit
-	}
-	if s.page != nil && *s.page > 0 {
-		m["currentPage"] = *s.page
 	}
 	if s.startTime != nil {
 		m["startAt"] = *s.startTime
@@ -69,12 +94,11 @@ func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.endTime != nil {
 		m["endAt"] = *s.endTime
 	}
-
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 
 	var answ struct {
@@ -82,13 +106,29 @@ func (s *spot_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption
 			Items []spot_ordersHistory_Response `json:"items"`
 		} `json:"data"`
 	}
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
 	}
+	return answ.Result.Items, nil
+}
 
-	return s.convert.convertOrdersHistory(answ.Result.Items), nil
+func paginateSpotOrdersHistory(in []entity.Spot_OrdersHistory, limit *int64, page *int64) []entity.Spot_OrdersHistory {
+	if limit == nil || *limit <= 0 {
+		return in
+	}
+	p := int64(1)
+	if page != nil && *page > 0 {
+		p = *page
+	}
+	start := (p - 1) * *limit
+	if start >= int64(len(in)) {
+		return []entity.Spot_OrdersHistory{}
+	}
+	end := start + *limit
+	if end > int64(len(in)) {
+		end = int64(len(in))
+	}
+	return in[start:end]
 }
 
 type spot_ordersHistory_Response struct {

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -29,6 +32,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -140,8 +162,14 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 			m["type"] = "STOP_MARKET"
 		}
 
-		// если size указан — частичное закрытие позиции
-		if s.size != nil {
+		entire := s.entirePosition != nil && *s.entirePosition
+		if entire {
+			// closePosition still wants quantity but must not be combined with reduceOnly.
+			m["closePosition"] = "true"
+			if s.size != nil {
+				m["quantity"] = *s.size
+			}
+		} else if s.size != nil {
 			m["quantity"] = *s.size
 			if s.hedgeMode == nil || *s.hedgeMode == false {
 				m["reduceOnly"] = "true"
@@ -152,7 +180,7 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 
 		// reduceOnly если явно задан (пусть переопределяет/дублирует — биржа разрулит)
-		if s.reduce != nil && *s.reduce == true {
+		if !entire && s.reduce != nil && *s.reduce == true {
 			m["reduceOnly"] = "true"
 		}
 
@@ -181,6 +209,10 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	// --- end TP / SL branch ---
+	if positionID := s.wholePositionToClose(ctx, opts...); positionID != "" {
+		return s.closePosition(ctx, positionID, opts...)
+	}
+
 	if s.symbol != nil {
 		m["symbol"] = *s.symbol
 	}
@@ -218,6 +250,21 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 	}
 
+	if s.tpPrice != nil {
+		j, err := bingxAttachedTpsl("TAKE_PROFIT_MARKET", *s.tpPrice)
+		if err != nil {
+			return res, err
+		}
+		m["takeProfit"] = j
+	}
+	if s.slPrice != nil {
+		j, err := bingxAttachedTpsl("STOP_MARKET", *s.slPrice)
+		if err != nil {
+			return res, err
+		}
+		m["stopLoss"] = j
+	}
+
 	r.SetParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
@@ -234,6 +281,97 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return s.convert.convertPlaceOrder_extra(answ.Result), nil
+}
+
+// A reduce-only MARKET order below the venue min qty is rejected, so a full close goes through closePosition, which has no min qty.
+func (s *futures_placeOrder) wholePositionToClose(ctx context.Context, opts ...utils.RequestOption) string {
+	if s.reduce == nil || !*s.reduce || s.orderType == nil || *s.orderType != entity.OrderTypeMarket ||
+		s.symbol == nil || s.side == nil || s.size == nil {
+		return ""
+	}
+	size, ok := new(big.Rat).SetString(strings.TrimSpace(*s.size))
+	if !ok || size.Sign() <= 0 {
+		return ""
+	}
+	hedge := s.hedgeMode != nil && *s.hedgeMode
+	if hedge && s.positionSide == nil {
+		return ""
+	}
+
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/openApi/swap/v2/user/positions", SecType: utils.SecTypeSigned}
+	r.SetParams(utils.Params{"symbol": *s.symbol})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return ""
+	}
+	var answ struct {
+		Result []futures_Position `json:"data"`
+	}
+	if json.Unmarshal(data, &answ) != nil {
+		return ""
+	}
+
+	sell := strings.EqualFold(string(*s.side), string(entity.SideTypeSell))
+	var match *futures_Position
+	var amt *big.Rat
+	for i, p := range answ.Result {
+		v, ok := new(big.Rat).SetString(strings.TrimSpace(p.PositionAmt))
+		if p.Symbol != *s.symbol || !ok || v.Sign() == 0 || p.PositionId == "" {
+			continue
+		}
+		side := strings.ToUpper(p.PositionSide)
+		var fits bool
+		if hedge {
+			fits = side == strings.ToUpper(string(*s.positionSide))
+		} else {
+			fits = side == "LONG" && sell || side == "SHORT" && !sell || side == "BOTH" && (v.Sign() > 0) == sell
+		}
+		if !fits {
+			continue
+		}
+		if match != nil {
+			return ""
+		}
+		match, amt = &answ.Result[i], new(big.Rat).Abs(v)
+	}
+	if match == nil || size.Cmp(amt) < 0 {
+		return ""
+	}
+	return match.PositionId
+}
+
+func (s *futures_placeOrder) closePosition(ctx context.Context, positionID string, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
+	r := &utils.Request{Method: http.MethodPost, Endpoint: "/openApi/swap/v1/trade/closePosition", SecType: utils.SecTypeSigned}
+	r.SetParams(utils.Params{"positionId": positionID})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	var answ struct {
+		Data struct {
+			OrderID json.Number `json:"orderId"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
+	}
+	if answ.Data.OrderID == "" {
+		return nil, fmt.Errorf("bingx futures closePosition: no orderId in response %s", data)
+	}
+	return []entity.PlaceOrder{{OrderID: answ.Data.OrderID.String(), Ts: time.Now().UTC().UnixMilli()}}, nil
+}
+
+// BingX rejects the nested stopPrice when it is a quoted string, so it goes out as a JSON number.
+func bingxAttachedTpsl(orderType, stopPrice string) (string, error) {
+	j, err := json.Marshal(struct {
+		Type        string      `json:"type"`
+		StopPrice   json.Number `json:"stopPrice"`
+		WorkingType string      `json:"workingType"`
+	}{orderType, json.Number(strings.TrimSpace(stopPrice)), "MARK_PRICE"})
+	if err != nil {
+		return "", err
+	}
+	return string(j), nil
 }
 
 type futures_placeOrder_Response_Extra struct {

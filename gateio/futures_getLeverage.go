@@ -53,33 +53,67 @@ func (s *futures_getLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 		return res, err
 	}
 	var answ []futures_leverage
-
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
+	if err = json.Unmarshal(data, &answ); err != nil {
+		var one futures_leverage
+		if json.Unmarshal(data, &one) != nil {
+			return res, err
+		}
+		answ = []futures_leverage{one}
 	}
 
 	if len(answ) == 0 {
 		return res, errors.New("Zero Answers")
 	}
 
-	if s.marginMode != nil {
-		switch *s.marginMode {
-		case entity.MarginModeTypeCross:
-			res.Leverage = answ[0].Cross_leverage_limit
-			res.LongLeverage = answ[0].Cross_leverage_limit
-			res.ShortLeverage = answ[0].Cross_leverage_limit
-		case entity.MarginModeTypeIsolated:
-			res.Leverage = answ[0].Leverage
-			res.LongLeverage = answ[0].Leverage
-			res.ShortLeverage = answ[0].Leverage
-		}
-	} else {
+	if s.marginMode == nil {
+		return res, errors.New("Invalid marginMode")
+	}
+	switch *s.marginMode {
+	case entity.MarginModeTypeCross, entity.MarginModeTypeIsolated:
+	default:
 		return res, errors.New("Invalid marginMode")
 	}
 
+	rows := s.rowsForMode(answ)
+	res.Leverage = s.leverageOf(rows[0])
+	res.LongLeverage = res.Leverage
+	res.ShortLeverage = res.Leverage
+	for _, row := range rows {
+		switch row.Mode {
+		case "dual_long":
+			res.LongLeverage = s.leverageOf(row)
+		case "dual_short":
+			res.ShortLeverage = s.leverageOf(row)
+		}
+	}
+
 	return res, nil
-	// return s.convert.convertLeverage(answ[0]), nil
+}
+
+// Hedge Split mode returns cross and isolated positions side by side; keep the requested margin mode's rows.
+func (s *futures_getLeverage) rowsForMode(in []futures_leverage) []futures_leverage {
+	want := strings.ToLower(string(*s.marginMode))
+	var out []futures_leverage
+	for _, row := range in {
+		if row.Pos_margin_mode == "" || row.Pos_margin_mode == want {
+			out = append(out, row)
+		}
+	}
+	if len(out) == 0 {
+		return in
+	}
+	return out
+}
+
+func (s *futures_getLeverage) leverageOf(row futures_leverage) string {
+	v := row.Leverage
+	if *s.marginMode == entity.MarginModeTypeCross {
+		v = row.Cross_leverage_limit
+	}
+	if v == "" {
+		return row.Lever
+	}
+	return v
 }
 
 type futures_leverage struct {
@@ -87,6 +121,9 @@ type futures_leverage struct {
 	Сontract             string `json:"contract"`
 	Leverage             string `json:"leverage"`
 	Cross_leverage_limit string `json:"cross_leverage_limit"`
+	Mode                 string `json:"mode"`
+	Pos_margin_mode      string `json:"pos_margin_mode"`
+	Lever                string `json:"lever"`
 }
 
 // type futures_leverage struct {

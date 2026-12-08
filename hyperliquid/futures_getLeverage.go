@@ -39,6 +39,12 @@ func (s *futures_getLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 		return res, fmt.Errorf("hyperliquid futures getLeverage: symbol is required")
 	}
 
+	coin, err := resolvePerpCoin(ctx, s.callAPI, strings.TrimSpace(*s.symbol), opts...)
+	if err != nil {
+		return res, err
+	}
+
+	// clearinghouseState lists leverage only for open positions; activeAssetData has it for any coin.
 	r := &utils.Request{
 		Method:   http.MethodPost,
 		Endpoint: "/info",
@@ -46,8 +52,9 @@ func (s *futures_getLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 	}
 
 	b, _ := json.Marshal(map[string]interface{}{
-		"type": "clearinghouseState",
+		"type": "activeAssetData",
 		"user": s.user,
+		"coin": coin,
 	})
 	r.BodyString = string(b)
 
@@ -55,13 +62,20 @@ func (s *futures_getLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 	if err != nil {
 		return res, err
 	}
-	// log.Println("=b8e07d=", string(data))
-	answ := futures_clearinghouseState{}
+	answ := hlActiveAssetData{}
 	if err := json.Unmarshal(data, &answ); err != nil {
 		return res, err
 	}
 
-	return s.convert.convertLeverage(answ, strings.TrimSpace(*s.symbol), s.marginMode), nil
+	return s.convert.convertLeverage(answ, coin), nil
+}
+
+type hlActiveAssetData struct {
+	Coin     string `json:"coin"`
+	Leverage struct {
+		Type  string `json:"type"`
+		Value int64  `json:"value"`
+	} `json:"leverage"`
 }
 
 func futuresMatchSymbol(input string, coin string, assetID int) bool {

@@ -65,6 +65,11 @@ type futures_Position struct {
 	MarkPrice        string `json:"markPrice"`
 	PositionValue    string `json:"positionValue"`
 	OnlyOnePosition  bool   `json:"onlyOnePosition"`
+	InitialMargin    string `json:"initialMargin"`
+	Margin           string `json:"margin"`
+	RiskRate         string `json:"riskRate"`
+
+	LiquidationPrice utils.NumString `json:"liquidationPrice"`
 
 	CreateTime int64 `json:"createTime"`
 	UpdateTime int64 `json:"updateTime"`

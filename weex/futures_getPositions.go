@@ -31,7 +31,40 @@ func (s *futures_getPositions) Do(ctx context.Context, opts ...utils.RequestOpti
 		return res, err
 	}
 
-	return s.convert.convertPositions(answ), nil
+	res = s.convert.convertPositions(answ)
+	if len(res) > 0 {
+		marks := s.markPrices(ctx, opts...)
+		// A position row carries no mode, so it comes from the account; a failed read keeps hedge.
+		mode, modeErr := (&futures_getPositionMode{callAPI: s.callAPI}).Do(ctx, opts...)
+		for i := range res {
+			res[i].MarkPrice = marks[res[i].Symbol]
+			if modeErr == nil {
+				res[i].HedgeMode = mode.HedgeMode
+			}
+		}
+	}
+	return res, nil
+}
+
+// markPrices reads every symbol's mark price in one call: allPosition carries none. A failed read leaves them empty rather than hiding the positions.
+func (s *futures_getPositions) markPrices(ctx context.Context, opts ...utils.RequestOption) map[string]string {
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/capi/v3/market/premiumIndex", SecType: utils.SecTypeNone}
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil
+	}
+	var rows []struct {
+		Symbol    string `json:"symbol"`
+		MarkPrice string `json:"markPrice"`
+	}
+	if json.Unmarshal(data, &rows) != nil {
+		return nil
+	}
+	marks := make(map[string]string, len(rows))
+	for _, row := range rows {
+		marks[row.Symbol] = row.MarkPrice
+	}
+	return marks
 }
 
 type futures_Position struct {

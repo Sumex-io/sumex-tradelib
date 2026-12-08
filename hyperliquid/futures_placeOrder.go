@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -26,9 +28,31 @@ type futures_placeOrder struct {
 	positionSide  *entity.PositionSideType
 	marginMode    *entity.MarginModeType
 
-	reduce  *bool
-	tpOrder *bool
-	slOrder *bool
+	tpPrice *string
+	slPrice *string
+
+	reduce         *bool
+	tpOrder        *bool
+	slOrder        *bool
+	entirePosition *bool
+}
+
+// 10 bps left IOC market orders unfilled whenever the book moved between the l2Book read and the order (live F13/F37).
+const perpMarketSlippageBps = int64(100)
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -93,7 +117,12 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.side == nil {
 		return nil, fmt.Errorf("hyperliquid futures placeOrder: side is required")
 	}
-	if s.size == nil || strings.TrimSpace(*s.size) == "" {
+	reduceOnly := s.reduce != nil && *s.reduce
+	isTP := s.tpOrder != nil && *s.tpOrder
+	isSL := s.slOrder != nil && *s.slOrder
+	entire := s.entirePosition != nil && *s.entirePosition && (isTP || isSL)
+
+	if !entire && (s.size == nil || strings.TrimSpace(*s.size) == "") {
 		return nil, fmt.Errorf("hyperliquid futures placeOrder: size is required")
 	}
 
@@ -103,22 +132,26 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	isBuy := strings.EqualFold(string(*s.side), string(entity.SideTypeBuy))
-	size := normalizeDecimalString(strings.TrimSpace(*s.size))
+	// positionTpsl with size 0 closes whatever the position is when the trigger fires.
+	size := "0"
+	if !entire {
+		size = normalizeDecimalString(strings.TrimSpace(*s.size))
+	}
 
 	cloid := ""
 	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {
 		cloid = normalizeCloid(*s.clientOrderID)
 	}
 
-	reduceOnly := s.reduce != nil && *s.reduce
-	isTP := s.tpOrder != nil && *s.tpOrder
-	isSL := s.slOrder != nil && *s.slOrder
-
 	if isTP && isSL {
 		return nil, fmt.Errorf("hyperliquid futures placeOrder: tpOrder and slOrder cannot both be true")
 	}
 
 	grouping := "na"
+	if entire {
+		grouping = "positionTpsl"
+	}
+	var children []spotOrder
 	order := spotOrder{
 		A: asset,
 		B: isBuy,
@@ -136,8 +169,11 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 		// Hyperliquid требует валидный p даже для trigger isMarket=true.
 		// Для SELL p должен быть <= triggerPx, для BUY p должен быть >= triggerPx.
-		_, _, book, err := s.getPerpL2Book(ctx, coin, opts...)
+		bestBid, bestAsk, book, err := s.getPerpL2Book(ctx, coin, opts...)
 		if err != nil {
+			return nil, err
+		}
+		if err := rejectCrossedTrigger(isBuy, isTP, triggerPx, bestBid, bestAsk); err != nil {
 			return nil, err
 		}
 
@@ -189,13 +225,11 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 				return nil, fmt.Errorf("hyperliquid futures placeOrder: empty l2Book for %s", coin)
 			}
 
-			slipBps := int64(10)
-
 			pxRef := bestAsk
-			bps := slipBps
+			bps := perpMarketSlippageBps
 			if !isBuy {
 				pxRef = bestBid
-				bps = -slipBps
+				bps = -perpMarketSlippageBps
 			}
 
 			px, err := mulPxBps(pxRef, bps)
@@ -307,9 +341,17 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 	}
 
+	if !isTP && !isSL && order.T.Trigger == nil && (s.tpPrice != nil || s.slPrice != nil) {
+		children, err = s.attachedTpsl(ctx, coin, order, opts...)
+		if err != nil {
+			return nil, err
+		}
+		grouping = "normalTpsl"
+	}
+
 	action := spotOrderAction{
 		Type:     "order",
-		Orders:   []spotOrder{order},
+		Orders:   append([]spotOrder{order}, children...),
 		Grouping: grouping,
 	}
 
@@ -331,8 +373,8 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, err
 	}
 
-	if len(answ.Response.Data.Statuses) > 0 {
-		if e := strings.TrimSpace(answ.Response.Data.Statuses[0].Error); e != "" {
+	for _, st := range answ.Response.Data.Statuses {
+		if strings.TrimSpace(st.Error) != "" {
 			return nil, &aPIError{Raw: data}
 		}
 	}
@@ -344,6 +386,78 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return res, nil
+}
+
+// Children of a normalTpsl group: opposite side, reduce-only market triggers sized to the parent.
+func (s *futures_placeOrder) attachedTpsl(ctx context.Context, coin string, parent spotOrder, opts ...utils.RequestOption) ([]spotOrder, error) {
+	_, _, book, err := s.getPerpL2Book(ctx, coin, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	closeIsBuy := !parent.B
+	legs := []struct {
+		price *string
+		tpsl  string
+	}{{s.tpPrice, "tp"}, {s.slPrice, "sl"}}
+
+	out := make([]spotOrder, 0, 2)
+	for _, leg := range legs {
+		if leg.price == nil || strings.TrimSpace(*leg.price) == "" {
+			continue
+		}
+		triggerPx := normalizeDecimalString(strings.TrimSpace(*leg.price))
+
+		tick := inferTickFromBook(book)
+		if tick == "" {
+			tick = tickFromDecimals(triggerPx)
+		}
+		bps := int64(10)
+		if !closeIsBuy {
+			bps = -10
+		}
+		px, err := mulPxBps(triggerPx, bps)
+		if err != nil {
+			return nil, err
+		}
+		px, err = quantizeToTick(px, tick, closeIsBuy)
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, spotOrder{
+			A: parent.A,
+			B: closeIsBuy,
+			P: px,
+			S: parent.S,
+			R: true,
+			T: spotOrderT{Trigger: &spotOrderTrigger{IsMarket: true, TriggerPx: triggerPx, Tpsl: leg.tpsl}},
+		})
+	}
+	return out, nil
+}
+
+func rejectCrossedTrigger(closeIsBuy, isTP bool, triggerPx, bestBid, bestAsk string) error {
+	var ref *big.Rat
+	for _, px := range []string{bestBid, bestAsk} {
+		if v, ok := new(big.Rat).SetString(px); ok {
+			if ref == nil {
+				ref = v
+			} else {
+				ref = new(big.Rat).Quo(new(big.Rat).Add(ref, v), big.NewRat(2, 1))
+			}
+		}
+	}
+	trigger, ok := new(big.Rat).SetString(triggerPx)
+	if ref == nil || !ok {
+		return nil
+	}
+	firesAbove := closeIsBuy != isTP
+	if firesAbove && trigger.Cmp(ref) > 0 || !firesAbove && trigger.Cmp(ref) < 0 {
+		return nil
+	}
+	kind := map[bool]string{true: "TP", false: "SL"}[isTP]
+	return fmt.Errorf("hyperliquid futures placeOrder: %s trigger %s is already crossed by the market (%s) and would close the open position at once; to arm it on a limit fill, send it as tpPrice/slPrice of that limit order", kind, triggerPx, ref.FloatString(8))
 }
 
 func resolvePerpAsset(
@@ -383,6 +497,59 @@ func resolvePerpAsset(
 	}
 
 	return 0, "", fmt.Errorf("hyperliquid futures: cannot resolve perp asset for symbol %q", symbol)
+}
+
+// Coin names are the same on every network, so a leverage poll can skip reading meta.
+var (
+	perpCoinNamesMu sync.Mutex
+	perpCoinNames   map[string]string
+	perpCoinNamesAt time.Time
+)
+
+const perpCoinNamesTTL = 5 * time.Minute
+
+func resolvePerpCoin(
+	ctx context.Context,
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
+	symbol string,
+	opts ...utils.RequestOption,
+) (string, error) {
+	sym := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(symbol), "/", ""))
+	if _, e := strconv.Atoi(sym); e == nil || sym == "" {
+		_, coin, err := resolvePerpAsset(ctx, callAPI, symbol, opts...)
+		return coin, err
+	}
+	lookup := func(names map[string]string) (string, bool) {
+		if coin, ok := names[sym]; ok {
+			return coin, true
+		}
+		coin, ok := names[strings.TrimSuffix(sym, "USDC")]
+		return coin, ok
+	}
+
+	perpCoinNamesMu.Lock()
+	names, at := perpCoinNames, perpCoinNamesAt
+	perpCoinNamesMu.Unlock()
+	if coin, ok := lookup(names); ok && time.Since(at) < perpCoinNamesTTL {
+		return coin, nil
+	}
+
+	meta, err := getPerpMeta(ctx, callAPI, opts...)
+	if err != nil {
+		return "", err
+	}
+	names = make(map[string]string, len(meta.Universe))
+	for _, u := range meta.Universe {
+		name := strings.TrimSpace(u.Name)
+		names[strings.ToUpper(name)] = name
+	}
+	perpCoinNamesMu.Lock()
+	perpCoinNames, perpCoinNamesAt = names, time.Now()
+	perpCoinNamesMu.Unlock()
+	if coin, ok := lookup(names); ok {
+		return coin, nil
+	}
+	return "", fmt.Errorf("hyperliquid futures: cannot resolve perp asset for symbol %q", symbol)
 }
 
 func getPerpMeta(

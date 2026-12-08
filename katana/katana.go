@@ -2,6 +2,8 @@ package katana
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +37,6 @@ func baseURLFor(demo bool) string {
 	return katana_prod
 }
 
-// cacheTTL bounds how long a client reuses a resolved wallet address or market catalog.
 const cacheTTL = 5 * time.Minute
 
 // marketsCaches holds the catalog per host rather than per client. The catalog is public and
@@ -73,13 +74,6 @@ type SpotClient struct {
 	Debug      bool
 	logger     *log.Logger
 	TimeOffset int64
-
-	// Only the wallet is cached here: no SpotClient action reads the market catalog, because
-	// Katana lists no spot markets. The cache is per client, so a long-lived client refetches at
-	// most once per cacheTTL.
-	walletMu       sync.Mutex
-	walletCache    string
-	walletCachedAt time.Time
 }
 
 func (c *SpotClient) SetProxy(proxy string)  { c.Proxy = proxy }
@@ -124,7 +118,7 @@ func (c *SpotClient) signer() *katanaSigner {
 
 func (c *SpotClient) NewGetAccountInfo() *getAccountInfo {
 	return &getAccountInfo{
-		resolveWallet: c.resolveWallet,
+		resolveWallet: c.fetchWallet,
 		sign:          c.signer(),
 	}
 }
@@ -156,10 +150,6 @@ type FuturesClient struct {
 	// credential: it only moves those reads off the shared per-IP bucket onto an API account's
 	// own one. Leave it empty for a host the key is not registered for -- see callAPI.
 	PublicAPIKey string
-
-	walletMu       sync.Mutex
-	walletCache    string
-	walletCachedAt time.Time
 }
 
 func (c *FuturesClient) SetProxy(proxy string)  { c.Proxy = proxy }
@@ -197,7 +187,7 @@ func (c *FuturesClient) signer() *katanaSigner {
 
 func (c *FuturesClient) NewGetAccountInfo() *getAccountInfo {
 	return &getAccountInfo{
-		resolveWallet: c.resolveWallet,
+		resolveWallet: c.fetchWallet,
 		sign:          c.signer(),
 	}
 }
@@ -245,7 +235,7 @@ func (c *FuturesClient) NewOrdersHistory() *futures_ordersHistory {
 
 func (c *FuturesClient) NewPositionsHistory() *futures_positionsHistory {
 	return &futures_positionsHistory{
-		callAPI:       c.callAPI,
+		callAPI:       c.callAPIFillsCached,
 		resolveWallet: c.resolveWallet,
 		markets:       c.markets,
 	}
@@ -253,6 +243,13 @@ func (c *FuturesClient) NewPositionsHistory() *futures_positionsHistory {
 
 func (c *FuturesClient) NewUserTrades() *futures_userTrades {
 	return &futures_userTrades{
+		callAPI:       c.callAPIFillsCached,
+		resolveWallet: c.resolveWallet,
+	}
+}
+
+func (c *FuturesClient) NewFundingHistory() *futures_fundingHistory {
+	return &futures_fundingHistory{
 		callAPI:       c.callAPI,
 		resolveWallet: c.resolveWallet,
 	}
@@ -315,11 +312,6 @@ func (c *FuturesClient) NewSetLeverage() *futures_setLeverage {
 }
 
 // ===============RESOLVERS=================
-//
-// markets and resolveWallet are the two values almost every Katana action needs before it can
-// build a request, and both cost a round trip. They reach the action builders the way hyperliquid
-// passes `user`: injected by the factory. The wallet cache stays on the client because a wallet is
-// per credential; the market catalog does not, see marketsCaches.
 
 // markets fetches the tradable perpetual catalog (GET /v1/markets) and indexes it by symbol. Both
 // filters are load-bearing: non-perpetual markets (equities, metals) are out of scope, and a
@@ -360,59 +352,62 @@ func (c *FuturesClient) markets(ctx context.Context, opts ...utils.RequestOption
 // more, and still-ambiguous resolution is an error: on a cross-margin exchange, silently picking
 // one would place orders against the wrong wallet.
 func (c *FuturesClient) resolveWallet(ctx context.Context, opts ...utils.RequestOption) (string, error) {
-	c.walletMu.Lock()
-	if c.walletCache != "" && time.Since(c.walletCachedAt) < cacheTTL {
-		cached := c.walletCache
-		c.walletMu.Unlock()
-		return cached, nil
-	}
-	c.walletMu.Unlock()
-
-	r, err := walletsRequest()
-	if err != nil {
-		return "", err
-	}
-
-	data, _, err := c.callAPI(ctx, r, opts...)
-	if err != nil {
-		return "", err
-	}
-
-	var wallets []katanaWallet
-	if err := json.Unmarshal(data, &wallets); err != nil {
-		return "", err
-	}
-
-	wallet, err := pickWallet(wallets)
-	if err != nil {
-		return "", err
-	}
-	return c.cacheWallet(wallet), nil
+	return resolveWalletCached(ctx, c.callAPI, walletCacheKey(c.BaseURL, c.apiKey, c.secretKey), false, opts...)
 }
 
-func (c *FuturesClient) cacheWallet(wallet string) string {
-	c.walletMu.Lock()
-	c.walletCache = wallet
-	c.walletCachedAt = time.Now()
-	c.walletMu.Unlock()
-	return wallet
+// fetchWallet skips the cache: account info is how a connection proves its credentials.
+func (c *FuturesClient) fetchWallet(ctx context.Context, opts ...utils.RequestOption) (string, error) {
+	return resolveWalletCached(ctx, c.callAPI, walletCacheKey(c.BaseURL, c.apiKey, c.secretKey), true, opts...)
 }
 
 func (c *SpotClient) resolveWallet(ctx context.Context, opts ...utils.RequestOption) (string, error) {
-	c.walletMu.Lock()
-	if c.walletCache != "" && time.Since(c.walletCachedAt) < cacheTTL {
-		cached := c.walletCache
-		c.walletMu.Unlock()
-		return cached, nil
+	return resolveWalletCached(ctx, c.callAPI, walletCacheKey(c.BaseURL, c.apiKey, c.secretKey), false, opts...)
+}
+
+func (c *SpotClient) fetchWallet(ctx context.Context, opts ...utils.RequestOption) (string, error) {
+	return resolveWalletCached(ctx, c.callAPI, walletCacheKey(c.BaseURL, c.apiKey, c.secretKey), true, opts...)
+}
+
+// walletCacheTTL: the wallet is cached per credential at package level, since callers build a client per action.
+const walletCacheTTL = time.Minute
+
+type walletCacheEntry struct {
+	wallet   string
+	cachedAt time.Time
+}
+
+var (
+	walletCacheMu sync.Mutex
+	walletCaches  = map[string]walletCacheEntry{}
+)
+
+func walletCacheKey(baseURL, apiKey, secretKey string) string {
+	sum := sha256.Sum256([]byte(baseURL + "\x00" + apiKey + "\x00" + secretKey))
+	return hex.EncodeToString(sum[:])
+}
+
+func resolveWalletCached(
+	ctx context.Context,
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
+	key string,
+	fresh bool,
+	opts ...utils.RequestOption,
+) (string, error) {
+	if !fresh {
+		walletCacheMu.Lock()
+		cached, ok := walletCaches[key]
+		walletCacheMu.Unlock()
+		if ok && time.Since(cached.cachedAt) < walletCacheTTL {
+			return cached.wallet, nil
+		}
 	}
-	c.walletMu.Unlock()
 
 	r, err := walletsRequest()
 	if err != nil {
 		return "", err
 	}
 
-	data, _, err := c.callAPI(ctx, r, opts...)
+	data, _, err := callAPI(ctx, r, opts...)
 	if err != nil {
 		return "", err
 	}
@@ -426,15 +421,17 @@ func (c *SpotClient) resolveWallet(ctx context.Context, opts ...utils.RequestOpt
 	if err != nil {
 		return "", err
 	}
-	return c.cacheWallet(wallet), nil
-}
 
-func (c *SpotClient) cacheWallet(wallet string) string {
-	c.walletMu.Lock()
-	c.walletCache = wallet
-	c.walletCachedAt = time.Now()
-	c.walletMu.Unlock()
-	return wallet
+	walletCacheMu.Lock()
+	now := time.Now()
+	for k, e := range walletCaches {
+		if now.Sub(e.cachedAt) >= walletCacheTTL {
+			delete(walletCaches, k)
+		}
+	}
+	walletCaches[key] = walletCacheEntry{wallet: wallet, cachedAt: now}
+	walletCacheMu.Unlock()
+	return wallet, nil
 }
 
 // Unsigned: /v1/markets is Public tier, and signing it makes Katana validate the key, which fails

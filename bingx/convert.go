@@ -2,6 +2,7 @@ package bingx
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -237,7 +238,7 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 		return out
 	}
 
-	for _, item := range in.Orders {
+	for i, item := range in.Orders {
 		// positionSide := "LONG"
 		// // if item.PosSide == "net" {
 		// // 	if strings.ToUpper(item.Side) == "SELL" {
@@ -275,9 +276,28 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 			UpdateTime:    item.UpdateTime,
 			TpOrder:       istp,
 			SlOrder:       isls,
+			ReduceOnly:    item.ReduceOnly || in.closesWholePosition(i),
+
+			TakeProfitPrice: item.TakeProfit.price(),
+			StopLossPrice:   item.StopLoss.price(),
 		})
 	}
 	return out
+}
+
+// coverWholePosition reports a closePosition TP/SL with the live position size: BingX keeps origQty from placement.
+func (c *futures_converts) coverWholePosition(rows []entity.Futures_OrdersList, in futures_orderList, positions []entity.Futures_Positions) {
+	for i := range rows {
+		if i >= len(in.Orders) || !in.closesWholePosition(i) {
+			continue
+		}
+		for _, p := range positions {
+			if p.Symbol == rows[i].Symbol && p.PositionSide == rows[i].PositionSide && p.PositionSize != "" {
+				rows[i].PositionSize = strings.TrimPrefix(p.PositionSize, "-")
+				break
+			}
+		}
+	}
 }
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {
@@ -294,25 +314,36 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 			marginMode = string(entity.MarginModeTypeCross)
 		}
 		res = append(res, entity.Futures_Positions{
-			Symbol:       item.Symbol,
-			PositionSide: item.PositionSide,
-			PositionID:   item.PositionId,
-			PositionSize: item.PositionAmt,
-			EntryPrice:   item.AvgPrice,
-			MarkPrice:    item.MarkPrice,
-			// InitialMargin:    item.Initial_margin,
-			UnRealizedProfit: item.UnrealizedProfit,
-			RealizedProfit:   item.RealisedProfit,
-			Notional:         item.PositionValue,
-			// MarginRatio:      item.Maintenance_rate,
-			Leverage:   utils.Int64ToString(item.Leverage),
-			MarginMode: marginMode,
-			HedgeMode:  hedgeMode,
-			CreateTime: item.CreateTime,
-			UpdateTime: item.UpdateTime,
+			Symbol:            item.Symbol,
+			PositionSide:      item.PositionSide,
+			PositionID:        item.PositionId,
+			PositionSize:      item.PositionAmt,
+			EntryPrice:        item.AvgPrice,
+			MarkPrice:         item.MarkPrice,
+			LiquidationPrice:  item.LiquidationPrice.String(),
+			UnRealizedProfit:  item.UnrealizedProfit,
+			RealizedProfit:    item.RealisedProfit,
+			Notional:          item.PositionValue,
+			Margin:            firstNonEmpty(item.InitialMargin, item.Margin),
+			MaintenanceMargin: isolatedMaintenanceMargin(item),
+			Leverage:          utils.Int64ToString(item.Leverage),
+			MarginMode:        marginMode,
+			HedgeMode:         hedgeMode,
+			CreateTime:        item.CreateTime,
+			UpdateTime:        item.UpdateTime,
 		})
 	}
 	return res
+}
+
+// BingX sends no maintenance margin, only riskRate = maintenance margin / position margin (PnL included);
+// on cross the rate is not checked against the account, so the UI keeps its own estimate there.
+func isolatedMaintenanceMargin(item futures_Position) string {
+	maintenance := utils.StringToFloat(item.RiskRate) * utils.StringToFloat(item.Margin)
+	if !item.Isolated || maintenance <= 0 {
+		return ""
+	}
+	return utils.FloatToStringAll(math.Round(maintenance*1e8) / 1e8)
 }
 
 func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Response) (out []entity.Futures_OrdersHistory) {
@@ -401,4 +432,13 @@ func (c *futures_converts) convertPositionsHistory(in []futures_PositionsHistory
 func (c *futures_converts) convertListenKey(in futures_listenKey) (out entity.Futures_ListenKey) {
 	out.ListenKey = in.ListenKey
 	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

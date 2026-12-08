@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -43,11 +44,9 @@ func (c *SpotClient) callAPI(ctx context.Context, r *utils.Request, opts ...util
 
 	r.BaseURL = c.BaseURL
 	r.TimeOffset = c.TimeOffset
-	r.TmpApi = c.apiKey
-	r.TmpSig = c.secretKey
 
 	opts = append(opts, createFullURL, createBody, createSign, createHeaders, createReq)
-	err = r.ParseRequest(opts...)
+	req, err := r.Build(ctx, c.apiKey, c.secretKey, "", opts...)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
 	}
@@ -56,13 +55,6 @@ func (c *SpotClient) callAPI(ctx context.Context, r *utils.Request, opts ...util
 	c.debug("Body %s\n", r.BodyString)
 	c.debug("Sign %s\n", r.Sign)
 	c.debug("Headers %+v\n", r.Header)
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
-	if err != nil {
-		return []byte{}, &http.Header{}, err
-	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
 	c.debug("request: %#v\n", req)
 
 	res, err := r.DoFunc(req)
@@ -119,27 +111,17 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 
 	r.BaseURL = c.BaseURL
 	r.TimeOffset = c.TimeOffset
-	r.TmpApi = c.apiKey
-	r.TmpSig = c.secretKey
 
 	opts = append(opts, createFullURL, createBody, createSign, createHeadersFutures, createReq)
-	err = r.ParseRequest(opts...)
+	req, err := r.Build(ctx, c.apiKey, c.secretKey, "", opts...)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
-
 	}
 
 	c.debug("FullURL %s\n", r.FullURL)
 	c.debug("Body %s\n", r.BodyString)
 	c.debug("Sign %s\n", r.Sign)
 	c.debug("Headers %+v\n", r.Header)
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
-	if err != nil {
-		return []byte{}, &http.Header{}, err
-	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
 	c.debug("request: %#v\n", req)
 
 	res, err := r.DoFunc(req)
@@ -240,6 +222,26 @@ func createBodyFutures(r *utils.Request) error {
 	return nil
 }
 
+func unencodedQuery(q url.Values) string {
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		for _, v := range q[k] {
+			if b.Len() > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(v)
+		}
+	}
+	return b.String()
+}
+
 func createSign(r *utils.Request) error {
 	if r.SecType == utils.SecTypeSigned {
 		sf, err := utils.SignFunc(utils.KeyTypeHmac)
@@ -247,6 +249,12 @@ func createSign(r *utils.Request) error {
 			return err
 		}
 		raw := r.QueryString
+		// BingX signs unencoded values; it only differs once a value carries JSON (attached TP/SL).
+		if strings.ContainsAny(raw, "%") {
+			if unescaped := unencodedQuery(r.Query); strings.ContainsAny(unescaped, "{[") {
+				raw = unescaped
+			}
+		}
 
 		sign, err := sf(r.TmpSig, raw)
 		if err != nil {

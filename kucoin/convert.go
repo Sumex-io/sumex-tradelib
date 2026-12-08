@@ -2,6 +2,8 @@ package kucoin
 
 import (
 	"math"
+	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -128,26 +130,81 @@ func (c *spot_converts) convertOrdersHistory(in []spot_ordersHistory_Response) (
 		return out
 	}
 
+	// /api/v1/fills returns one row per fill, so an order filled in parts would show only a share of its fee.
+	type orderFills struct {
+		first          spot_ordersHistory_Response
+		size, funds    *big.Rat
+		fee            *big.Rat
+		firstCreatedAt int64
+		lastCreatedAt  int64
+		sizeOK, fundOK bool
+	}
+	byOrder := make(map[string]*orderFills, len(in))
+	order := make([]string, 0, len(in))
 	for _, item := range in {
+		agg, ok := byOrder[item.OrderId]
+		if !ok {
+			agg = &orderFills{first: item, size: new(big.Rat), funds: new(big.Rat), fee: new(big.Rat), sizeOK: true, fundOK: true}
+			byOrder[item.OrderId] = agg
+			order = append(order, item.OrderId)
+		}
+		if v, ok := new(big.Rat).SetString(strings.TrimSpace(item.Size)); ok {
+			agg.size.Add(agg.size, v)
+		} else {
+			agg.sizeOK = false
+		}
+		if v, ok := new(big.Rat).SetString(strings.TrimSpace(item.Funds)); ok {
+			agg.funds.Add(agg.funds, v)
+		} else {
+			agg.fundOK = false
+		}
+		if v, ok := new(big.Rat).SetString(strings.TrimSpace(item.Fee)); ok {
+			agg.fee.Add(agg.fee, v)
+		}
+		if item.CreatedAt > agg.lastCreatedAt {
+			agg.lastCreatedAt = item.CreatedAt
+		}
+		if agg.firstCreatedAt == 0 || item.CreatedAt < agg.firstCreatedAt {
+			agg.firstCreatedAt = item.CreatedAt
+		}
+	}
+
+	for _, id := range order {
+		agg := byOrder[id]
+		item := agg.first
+		size, price := item.Size, item.Price
+		if agg.sizeOK {
+			size = kucoinTrimRat(agg.size, 12)
+			if agg.fundOK && agg.size.Sign() != 0 {
+				price = kucoinTrimRat(new(big.Rat).Quo(agg.funds, agg.size), 12)
+			}
+		}
+
 		out = append(out, entity.Spot_OrdersHistory{
-			Symbol:  item.Symbol,
-			OrderID: item.OrderId,
-			// ClientOrderID: item.ClOrdId,
+			Symbol:        item.Symbol,
+			OrderID:       item.OrderId,
 			Side:          strings.ToUpper(item.Side),
-			Size:          item.Size,
-			Price:         item.Price,
-			ExecutedSize:  item.Size,
-			ExecutedPrice: item.Price,
-			Fee:           item.Fee,
+			Size:          size,
+			Price:         price,
+			ExecutedSize:  size,
+			ExecutedPrice: price,
+			Fee:           kucoinTrimRat(agg.fee, 12),
 			FeeAsset:      item.FeeCurrency,
 			Type:          strings.ToUpper(item.Type),
-			// Status:        strings.ToUpper(item.TradeType),
-			Status:     "FILLED",
-			CreateTime: item.CreatedAt,
-			UpdateTime: item.CreatedAt,
+			Status:        "FILLED",
+			CreateTime:    agg.firstCreatedAt,
+			UpdateTime:    agg.lastCreatedAt,
 		})
 	}
 	return out
+}
+
+func kucoinTrimRat(r *big.Rat, decimals int) string {
+	s := strings.TrimRight(strings.TrimRight(r.FloatString(decimals), "0"), ".")
+	if s == "" || s == "-0" {
+		return "0"
+	}
+	return s
 }
 
 func (c *spot_converts) convertListenKey(in spot_listenKey) (out entity.Spot_ListenKey) {
@@ -226,14 +283,8 @@ func (c *futures_converts) convertPlaceOrder(in placeOrder_Response) (out []enti
 
 func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []entity.Futures_OrdersList) {
 	for _, item := range answ {
-		positionSide := "LONG"
-		if item.PositionSide == "BOTH" {
-			if strings.ToUpper(item.Side) == "SELL" {
-				positionSide = "SHORT"
-			}
-		} else {
-			positionSide = strings.ToUpper(item.PositionSide)
-		}
+		reduceOnly := item.ReduceOnly || item.CloseOrder || item.TpOrder || item.SlOrder
+		positionSide := kucoinPositionSide(item.PositionSide, item.Side, reduceOnly)
 
 		res = append(res, entity.Futures_OrdersList{
 			Symbol:        item.Symbol,
@@ -252,9 +303,19 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			UpdateTime:    item.UpdatedAt,
 			TpOrder:       item.TpOrder,
 			SlOrder:       item.SlOrder,
+			ReduceOnly:    reduceOnly,
 		})
 	}
 	return res
+}
+
+// KuCoin clamps an unreachable long liquidation to the minimum price; 0 is how every venue says "none".
+func liquidationPrice(raw utils.NumString, positionSide string, markPrice float64) string {
+	liq, err := strconv.ParseFloat(raw.String(), 64)
+	if err == nil && positionSide == "LONG" && liq > 0 && markPrice > 0 && liq <= markPrice/1000 {
+		return "0"
+	}
+	return raw.String()
 }
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {
@@ -278,20 +339,23 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 		}
 
 		res = append(res, entity.Futures_Positions{
-			Symbol:           item.Symbol,
-			PositionSide:     positionSide,
-			PositionSize:     utils.FloatToStringAll(item.CurrentQty),
-			Leverage:         utils.FloatToStringAll(item.Leverage),
-			PositionID:       item.ID,
-			EntryPrice:       utils.FloatToStringAll(item.AvgEntryPrice),
-			MarkPrice:        utils.FloatToStringAll(item.MarkPrice),
-			UnRealizedProfit: utils.FloatToStringAll(item.UnrealisedPnl),
-			RealizedProfit:   utils.FloatToStringAll(item.RealisedPnl),
-			Notional:         utils.FloatToStringAll(item.CurrentCost),
-			HedgeMode:        hedgeMode,
-			MarginMode:       strings.ToUpper(item.MarginMode),
-			CreateTime:       item.OpeningTimestamp,
-			UpdateTime:       item.CurrentTimestamp,
+			Symbol:            item.Symbol,
+			PositionSide:      positionSide,
+			PositionSize:      utils.FloatToStringAll(item.CurrentQty),
+			Leverage:          utils.FloatToStringAll(item.Leverage),
+			PositionID:        item.ID,
+			EntryPrice:        utils.FloatToStringAll(item.AvgEntryPrice),
+			MarkPrice:         utils.FloatToStringAll(item.MarkPrice),
+			UnRealizedProfit:  utils.FloatToStringAll(item.UnrealisedPnl),
+			RealizedProfit:    utils.FloatToStringAll(item.RealisedPnl),
+			Notional:          utils.FloatToStringAll(item.CurrentCost),
+			LiquidationPrice:  liquidationPrice(item.LiquidationPrice, positionSide, item.MarkPrice),
+			Margin:            item.PosInit.String(),
+			MaintenanceMargin: item.PosMaint.String(),
+			HedgeMode:         hedgeMode,
+			MarginMode:        strings.ToUpper(item.MarginMode),
+			CreateTime:        item.OpeningTimestamp,
+			UpdateTime:        item.CurrentTimestamp,
 		})
 	}
 	return res
@@ -353,7 +417,7 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 // 	return out
 // }
 
-func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Response) (out []entity.Futures_OrdersHistory) {
+func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Response, fees map[string]kucoinOrderFee) (out []entity.Futures_OrdersHistory) {
 	if len(in) == 0 {
 		return out
 	}
@@ -368,17 +432,11 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			continue
 		}
 
-		positionSide := "LONG"
-		hedgeMode := false
+		isTP, isSL := kucoinStopFlags(item.Side, item.Stop)
+		reduceOnly := item.ReduceOnly || item.CloseOrder || isTP || isSL
 
-		if strings.ToUpper(item.PositionSide) != "BOTH" && item.PositionSide != "" {
-			hedgeMode = true
-			positionSide = strings.ToUpper(item.PositionSide)
-		} else {
-			if strings.ToUpper(item.Side) == "SELL" {
-				positionSide = "SHORT"
-			}
-		}
+		positionSide := kucoinPositionSide(item.PositionSide, item.Side, reduceOnly)
+		hedgeMode := strings.ToUpper(item.PositionSide) != "BOTH" && item.PositionSide != ""
 
 		orderType := strings.ToUpper(item.Type)
 		if orderType == "" {
@@ -398,7 +456,12 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			price = item.StopPrice
 		}
 
-		isTP, isSL := kucoinStopFlags(item.Side, item.Stop)
+		positionSize, executedSize := utils.FloatToStringAll(item.Size), utils.FloatToStringAll(filledSize)
+
+		fee, feeAsset := item.Fee, item.FeeCurrency
+		if f, ok := fees[item.ID]; ok {
+			fee, feeAsset = f.fee, f.currency
+		}
 
 		out = append(out, entity.Futures_OrdersHistory{
 			Symbol:        item.Symbol,
@@ -406,12 +469,12 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			ClientOrderID: item.ClientOid,
 			Side:          strings.ToUpper(item.Side),
 			PositionSide:  positionSide,
-			PositionSize:  utils.FloatToStringAll(item.Size),
-			ExecutedSize:  utils.FloatToStringAll(filledSize),
+			PositionSize:  positionSize,
+			ExecutedSize:  executedSize,
 			Price:         price,
 			ExecutedPrice: execPrice,
-			Fee:           item.Fee,
-			FeeAsset:      item.FeeCurrency,
+			Fee:           fee,
+			FeeAsset:      feeAsset,
 			Leverage:      item.Leverage,
 			HedgeMode:     hedgeMode,
 			MarginMode:    strings.ToUpper(item.MarginMode),
@@ -421,10 +484,22 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			UpdateTime:    item.UpdatedAt,
 			TpOrder:       isTP,
 			SlOrder:       isSL,
+			ReduceOnly:    reduceOnly,
 		})
 	}
 
 	return out
+}
+
+// kucoinPositionSide: in one-way mode (BOTH) a reduce-only order closes the side opposite to its own.
+func kucoinPositionSide(positionSide, side string, reduceOnly bool) string {
+	if ps := strings.ToUpper(positionSide); ps != "BOTH" && ps != "" {
+		return ps
+	}
+	if (strings.ToUpper(side) == "SELL") != reduceOnly {
+		return "SHORT"
+	}
+	return "LONG"
 }
 
 func kucoinStopFlags(side string, stop string) (isTP bool, isSL bool) {

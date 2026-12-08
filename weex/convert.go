@@ -188,11 +188,6 @@ func (c *futures_converts) convertPlaceOrder(in futures_placeOrder_Response) (ou
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {
 	for _, item := range answ {
-		// hedgeMode := false
-		// if item.SeparatedMode == "SEPARATED" {
-		// 	hedgeMode = true
-		// }
-
 		if strings.ToUpper(item.MarginType) == "CROSSED" {
 			item.MarginType = string(entity.MarginModeTypeCross)
 		} else {
@@ -215,11 +210,10 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 			RealizedProfit:   "",
 			Notional:         item.OpenValue,
 			Margin:           weexPositionMargin(item),
-			// HedgeMode:        hedgeMode,
-			HedgeMode:  true,
-			MarginMode: strings.ToUpper(item.MarginType),
-			CreateTime: item.CreatedTime,
-			UpdateTime: item.UpdatedTime,
+			HedgeMode:        true,
+			MarginMode:       strings.ToUpper(item.MarginType),
+			CreateTime:       item.CreatedTime,
+			UpdateTime:       item.UpdatedTime,
 		})
 	}
 	return res
@@ -229,7 +223,12 @@ func weexPositionMargin(item futures_Position) string {
 	if item.MarginType == string(entity.MarginModeTypeIsolated) && utils.StringToFloat(item.IsolatedMargin) > 0 {
 		return item.IsolatedMargin
 	}
-	return item.MarginSize
+	// marginSize is "100" for every cross position, so cross margin is the opening value over leverage
+	leverage := weexDecimal(item.Leverage)
+	if leverage.Sign() <= 0 {
+		return ""
+	}
+	return weexDecimalString(new(big.Rat).Quo(weexDecimal(item.OpenValue), leverage))
 }
 
 func calcWeexPositionEntryPrice(item futures_Position) string {

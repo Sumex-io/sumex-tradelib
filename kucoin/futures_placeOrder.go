@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 
@@ -29,6 +31,25 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	tpPrice        *string
+	slPrice        *string
+	entirePosition *bool
+}
+
+func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
+	s.tpPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) SlPrice(v string) *futures_placeOrder {
+	s.slPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) EntirePosition(v bool) *futures_placeOrder {
+	s.entirePosition = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -154,7 +175,7 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		// reduceOnly/closeOrder:
 		// - если size задан -> reduceOnly=true (частичное закрытие)
 		// - если size НЕ задан -> closeOrder=true (закрыть всё)
-		if s.size != nil && strings.TrimSpace(*s.size) != "" {
+		if s.size != nil && strings.TrimSpace(*s.size) != "" && (s.entirePosition == nil || !*s.entirePosition) {
 			m["size"] = *s.size
 			m["reduceOnly"] = true
 		} else {
@@ -189,6 +210,10 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 		// защита: для TP/SL всегда true (чтобы не открыть позицию случайно)
 		m["reduceOnly"] = true
+
+		if err := s.rejectCrossedTrigger(ctx, m["stop"] == "up", isTP, opts...); err != nil {
+			return res, err
+		}
 
 		r.SetFormParams(m)
 
@@ -254,6 +279,22 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["reduceOnly"] = true
 	}
 
+	// st-orders legs are named by trigger direction: a short takes profit below and stops out above.
+	if s.tpPrice != nil || s.slPrice != nil {
+		r.Endpoint = "/api/v1/st-orders"
+		m["stopPriceType"] = "TP"
+		upPrice, downPrice := s.tpPrice, s.slPrice
+		if s.side != nil && *s.side == entity.SideTypeSell {
+			upPrice, downPrice = s.slPrice, s.tpPrice
+		}
+		if upPrice != nil {
+			m["triggerStopUpPrice"] = *upPrice
+		}
+		if downPrice != nil {
+			m["triggerStopDownPrice"] = *downPrice
+		}
+	}
+
 	r.SetFormParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
@@ -269,5 +310,45 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return res, err
 	}
 
+	if s.orderType != nil && *s.orderType == entity.OrderTypeMarket {
+		if err := s.confirmMarketFill(ctx, answ.Result.OrderId, opts...); err != nil {
+			return res, err
+		}
+	}
+
 	return s.convert.convertPlaceOrder(answ.Result), nil
+}
+
+func (s *futures_placeOrder) rejectCrossedTrigger(ctx context.Context, firesAbove, isTP bool, opts ...utils.RequestOption) error {
+	trigger, ok := new(big.Rat).SetString(strings.TrimSpace(*s.price))
+	if !ok {
+		return fmt.Errorf("kucoin futures_placeOrder: bad trigger price %q", *s.price)
+	}
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: "/api/v1/ticker",
+		SecType:  utils.SecTypeNone,
+	}
+	r.SetParams(utils.Params{"symbol": *s.symbol})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return err
+	}
+	var answ struct {
+		Data struct {
+			Price string `json:"price"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return err
+	}
+	last, ok := new(big.Rat).SetString(answ.Data.Price)
+	if !ok {
+		return fmt.Errorf("kucoin futures_placeOrder: no last price for %s", *s.symbol)
+	}
+	if firesAbove && trigger.Cmp(last) > 0 || !firesAbove && trigger.Cmp(last) < 0 {
+		return nil
+	}
+	kind := map[bool]string{true: "TP", false: "SL"}[isTP]
+	return fmt.Errorf("kucoin futures_placeOrder: %s trigger %s is already crossed by the market (%s) and would close the open position at once; to arm it on a limit fill, send it as tpPrice/slPrice of that limit order", kind, *s.price, answ.Data.Price)
 }

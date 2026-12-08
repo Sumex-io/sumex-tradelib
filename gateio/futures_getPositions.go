@@ -64,6 +64,9 @@ type futures_Position struct {
 	Size                 int64  `json:"size"`
 	Maintenance_rate     string `json:"maintenance_rate"`
 	Initial_margin       string `json:"initial_margin"`
+	Margin               string `json:"margin"`
+	Maintenance_margin   string `json:"maintenance_margin"`
+	Liq_price            string `json:"liq_price"`
 	Open_time            int64  `json:"open_time"`
 	Update_time          int64  `json:"update_time"`
 }

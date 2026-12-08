@@ -187,12 +187,22 @@ func (c *FuturesClient) NewUserTrades() *futures_userTrades {
 	}
 }
 
+func (c *FuturesClient) NewFundingHistory() *futures_fundingHistory {
+	return &futures_fundingHistory{
+		callAPI: c.callAPI,
+		user:    c.apiKey,
+	}
+}
+
 func (c *FuturesClient) NewPlaceOrder() *futures_placeOrder {
 	return &futures_placeOrder{callAPI: c.callAPI}
 }
 
 func (c *FuturesClient) NewAmendOrder() *futures_amendOrder {
-	return &futures_amendOrder{callAPI: c.callAPI}
+	return &futures_amendOrder{
+		callAPI: c.callAPI,
+		user:    c.apiKey,
+	}
 }
 
 func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {

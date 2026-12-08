@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -68,12 +69,12 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["orderId"] = *s.orderID
 	}
 
-	if s.newSize != nil {
-		m["qty"] = *s.newSize
+	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
+		m["qty"] = strings.TrimSpace(*s.newSize)
 	}
 
-	if s.newPrice != nil {
-		m["price"] = *s.newPrice
+	if s.newPrice != nil && strings.TrimSpace(*s.newPrice) != "" {
+		m["price"] = strings.TrimSpace(*s.newPrice)
 	}
 
 	r.SetFormParams(m)

@@ -2,6 +2,7 @@ package gateio
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -255,15 +256,18 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 			PositionSize: fmt.Sprintf("%d", item.Size),
 			Leverage:     leverage,
 			// PositionID:       item.PosID,
-			EntryPrice:       item.Entry_price,
-			MarkPrice:        item.Mark_price,
-			UnRealizedProfit: item.Unrealised_pnl,
-			RealizedProfit:   item.Realised_pnl,
-			Notional:         item.Value,
-			HedgeMode:        hedgeMode,
-			MarginMode:       marginMode,
-			CreateTime:       item.Open_time,
-			UpdateTime:       item.Update_time,
+			EntryPrice:        item.Entry_price,
+			MarkPrice:         item.Mark_price,
+			LiquidationPrice:  item.Liq_price,
+			UnRealizedProfit:  item.Unrealised_pnl,
+			RealizedProfit:    item.Realised_pnl,
+			Notional:          item.Value,
+			Margin:            gateioPositionMargin(item),
+			MaintenanceMargin: item.Maintenance_margin,
+			HedgeMode:         hedgeMode,
+			MarginMode:        marginMode,
+			CreateTime:        item.Open_time,
+			UpdateTime:        item.Update_time,
 		})
 	}
 	return res
@@ -271,13 +275,7 @@ func (c *futures_converts) convertPositions(answ []futures_Position) (res []enti
 
 func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []entity.Futures_OrdersList) {
 	for _, item := range answ {
-		positionSide := "LONG"
-		side := "BUY"
-		if item.Size < 0 {
-			positionSide = "SHORT"
-			side = "SELL"
-
-		}
+		side, positionSide, closing := gateioOrderSides(item.Size, item.IsReduceOnly || item.Is_close, item.AutoSize)
 		// if item.PosSide == "net" {
 		// 	if strings.ToUpper(item.Side) == "SELL" {
 		// 		positionSide = "SHORT"
@@ -289,6 +287,10 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 		if item.Size < 0 {
 			item.Size = 0 - item.Size
 		}
+		left := item.Left
+		if left < 0 {
+			left = -left
+		}
 
 		res = append(res, entity.Futures_OrdersList{
 			Symbol:        item.Contract,
@@ -298,13 +300,18 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			Side:         side,
 			PositionSide: positionSide,
 			PositionSize: fmt.Sprintf("%d", item.Size),
-			// ExecutedSize: utils.Int64ToString(item.Left),
-			Price: item.Price,
+			ExecutedSize: fmt.Sprintf("%d", item.Size-left),
+			Price:        item.Price,
 			// Leverage:      item.Lever,
-			Type:       "LIMIT",
-			Status:     strings.ToUpper(item.Status),
-			CreateTime: int64(item.Create_time),
-			UpdateTime: int64(item.Update_time),
+			Type:   "LIMIT",
+			Status: strings.ToUpper(item.Status),
+			// Gate answers in seconds with a fraction.
+			CreateTime: int64(math.Round(item.Create_time * 1000)),
+			UpdateTime: int64(math.Round(item.Update_time * 1000)),
+			ReduceOnly: closing,
+
+			TakeProfitPrice: utils.PriceOrEmpty(item.TpTrigger),
+			StopLossPrice:   utils.PriceOrEmpty(item.SlTrigger),
 		})
 	}
 	return res
@@ -381,10 +388,47 @@ func (c *futures_converts) convertPositionsHistory(in []futures_PositionsHistory
 			Fee:                 item.Pnl_fee,
 			Funding:             item.Pnl_fund,
 			// MarginMode:          mMode,
-			Leverage:   item.Leverage,
+			Leverage:   gateioLeverage(item.Lever, item.Leverage),
 			CreateTime: item.First_open_time * 1000,
 			UpdateTime: item.Time * 1000,
 		})
 	}
 	return out
+}
+
+// gateioOrderSides: Gate signs the size by side; a closing order (reduce-only, close, auto_size) sits on the opposite position.
+func gateioOrderSides(size int64, reduceOnly bool, autoSize string) (side, positionSide string, closing bool) {
+	side = "BUY"
+	if size < 0 {
+		side = "SELL"
+	}
+	switch strings.ToLower(strings.TrimSpace(autoSize)) {
+	case "close_long":
+		return "SELL", "LONG", true
+	case "close_short":
+		return "BUY", "SHORT", true
+	}
+	positionSide = "LONG"
+	if (side == "SELL") != reduceOnly {
+		positionSide = "SHORT"
+	}
+	return side, positionSide, reduceOnly
+}
+
+// gateioLeverage: Gate reports "0" as the leverage of a cross position.
+func gateioLeverage(values ...string) string {
+	for _, v := range values {
+		if utils.StringToFloat(v) != 0 {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// gateioPositionMargin: margin is the isolated position margin; cross positions report initial_margin instead.
+func gateioPositionMargin(item futures_Position) string {
+	if utils.StringToFloat(item.Margin) != 0 {
+		return item.Margin
+	}
+	return item.Initial_margin
 }

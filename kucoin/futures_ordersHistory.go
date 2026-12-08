@@ -3,7 +3,9 @@ package kucoin
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"net/http"
+	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
 	"github.com/Sumex-io/sumex-tradelib/utils"
@@ -18,6 +20,7 @@ type futures_ordersHistory struct {
 	endTime   *int64
 	limit     *int64
 	page      *int64
+	brief     bool
 }
 
 func (s *futures_ordersHistory) Symbol(symbol string) *futures_ordersHistory {
@@ -45,6 +48,12 @@ func (s *futures_ordersHistory) Page(page int64) *futures_ordersHistory {
 	return s
 }
 
+// Brief skips what only stats and the history tab need (fees from fills, the archive edge): a TP/SL status poll asks this way.
+func (s *futures_ordersHistory) Brief(brief bool) *futures_ordersHistory {
+	s.brief = brief
+	return s
+}
+
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	// ------------------------------------------------
 	// 1) Общая история done orders
@@ -54,7 +63,14 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		return res, err
 	}
 
-	out := s.convert.convertOrdersHistory(dropInverse(normalItems, func(o futures_ordersHistory_Response) string { return o.Symbol }))
+	var fills []futures_userTrade
+	if !s.brief {
+		if fills, err = s.fetchFills(ctx, opts...); err != nil {
+			return res, err
+		}
+	}
+
+	out := s.convert.convertOrdersHistory(dropInverse(normalItems, func(o futures_ordersHistory_Response) string { return o.Symbol }), sumKucoinFeesByOrder(fills))
 
 	// ------------------------------------------------
 	// 2) Done stop orders для разметки TP/SL
@@ -159,6 +175,92 @@ func (s *futures_ordersHistory) fetchDoneOrders(ctx context.Context, opts ...uti
 	}
 
 	return answ.Result.Items, nil
+}
+
+const (
+	futuresFillsPageSize = 1000
+	futuresFillsMaxPages = 10
+)
+
+// fetchFills reads the fills of the same window: the done-orders list carries no fee.
+func (s *futures_ordersHistory) fetchFills(ctx context.Context, opts ...utils.RequestOption) ([]futures_userTrade, error) {
+	var fills []futures_userTrade
+	for page := 1; page <= futuresFillsMaxPages; page++ {
+		items, err := s.fetchFillsPage(ctx, page, opts...)
+		if err != nil {
+			return nil, err
+		}
+		fills = append(fills, items...)
+		if len(items) < futuresFillsPageSize {
+			break
+		}
+		if page == futuresFillsMaxPages {
+			utils.MarkTruncated(ctx)
+		}
+	}
+	return fills, nil
+}
+
+func (s *futures_ordersHistory) fetchFillsPage(ctx context.Context, page int, opts ...utils.RequestOption) ([]futures_userTrade, error) {
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: "/api/v1/fills",
+		SecType:  utils.SecTypeSigned,
+	}
+
+	m := utils.Params{"pageSize": futuresFillsPageSize, "currentPage": page}
+	if s.symbol != nil {
+		m["symbol"] = *s.symbol
+	}
+	if s.startTime != nil {
+		m["startAt"] = *s.startTime
+	}
+	if s.endTime != nil {
+		m["endAt"] = *s.endTime
+	}
+	r.SetParams(m)
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	var answ struct {
+		Result struct {
+			Items []futures_userTrade `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
+	}
+
+	return answ.Result.Items, nil
+}
+
+type kucoinOrderFee struct {
+	fee      string
+	currency string
+}
+
+func sumKucoinFeesByOrder(fills []futures_userTrade) map[string]kucoinOrderFee {
+	sums := make(map[string]*big.Rat, len(fills))
+	currency := make(map[string]string, len(fills))
+	for _, f := range fills {
+		fee, ok := new(big.Rat).SetString(strings.TrimSpace(f.Fee))
+		if f.OrderID == "" || !ok {
+			continue
+		}
+		if sums[f.OrderID] == nil {
+			sums[f.OrderID] = new(big.Rat)
+			currency[f.OrderID] = f.FeeCurrency
+		}
+		sums[f.OrderID].Add(sums[f.OrderID], fee)
+	}
+	out := make(map[string]kucoinOrderFee, len(sums))
+	for id, sum := range sums {
+		out[id] = kucoinOrderFee{fee: kucoinTrimRat(sum, 12), currency: currency[id]}
+	}
+	return out
 }
 
 func (s *futures_ordersHistory) fetchDoneStopOrders(ctx context.Context, opts ...utils.RequestOption) ([]futures_stopOrderHistory, error) {

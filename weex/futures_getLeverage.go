@@ -2,7 +2,6 @@ package weex
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,6 +13,7 @@ import (
 type futures_getLeverage struct {
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
 	convert futures_converts
+	account string
 
 	symbol     *string
 	marginMode *entity.MarginModeType
@@ -34,30 +34,11 @@ func (s *futures_getLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 		return res, errors.New("symbol is required")
 	}
 
-	r := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/capi/v3/account/symbolConfig",
-		SecType:  utils.SecTypeSigned,
-	}
-
-	m := utils.Params{
-		"symbol": *s.symbol,
-	}
-	r.SetParams(m)
-
-	data, _, err := s.callAPI(ctx, r, opts...)
+	row, err := symbolConfig(ctx, s.callAPI, s.account, *s.symbol, opts...)
 	if err != nil {
 		return res, err
 	}
-	var answ []futures_leverage
-	err = json.Unmarshal(data, &answ)
-	if err != nil {
-		return res, err
-	}
-
-	if len(answ) == 0 {
-		return res, errors.New("zero answer")
-	}
+	answ := []futures_leverage{row}
 
 	if s.marginMode != nil {
 		answ[0].MarginType = strings.ToUpper(string(*s.marginMode))

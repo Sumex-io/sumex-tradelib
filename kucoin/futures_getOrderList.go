@@ -226,6 +226,8 @@ type futures_orderList struct {
 	Status       string  `json:"status"`
 	CreatedAt    int64   `json:"createdAt"`
 	UpdatedAt    int64   `json:"updatedAt"`
+	ReduceOnly   bool    `json:"reduceOnly"`
+	CloseOrder   bool    `json:"closeOrder"`
 	TpOrder      bool    `json:"tpOrder" bson:"tpOrder"`
 	SlOrder      bool    `json:"slOrder" bson:"slOrder"`
 }

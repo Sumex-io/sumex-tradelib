@@ -151,6 +151,7 @@ type Futures_Positions struct {
 	Notional          string `json:"notional" bson:"notional"`
 	Margin            string `json:"margin,omitempty" bson:"margin,omitempty"`
 	MaintenanceMargin string `json:"maintenanceMargin,omitempty" bson:"maintenanceMargin,omitempty"`
+	FundingSinceOpen  string `json:"fundingSinceOpen,omitempty" bson:"fundingSinceOpen,omitempty"`
 	HedgeMode         bool   `json:"hedgeMode" bson:"hedgeMode"`
 	MarginMode        string `json:"marginMode" bson:"marginMode"`
 	CreateTime        int64  `json:"createTime" bson:"createTime"`
@@ -175,4 +176,19 @@ type Futures_OrdersList struct {
 	MarginMode    string `json:"marginMode" bson:"marginMode"`
 	TpOrder       bool   `json:"tpOrder" bson:"tpOrder"`
 	SlOrder       bool   `json:"slOrder" bson:"slOrder"`
+	ReduceOnly    bool   `json:"reduceOnly,omitempty" bson:"reduceOnly,omitempty"`
+
+	TakeProfitPrice string `json:"takeProfitPrice,omitempty" bson:"takeProfitPrice,omitempty"`
+	StopLossPrice   string `json:"stopLossPrice,omitempty" bson:"stopLossPrice,omitempty"`
+	ParentOrderID   string `json:"parentOrderId,omitempty" bson:"parentOrderId,omitempty"`
+}
+
+type Futures_FundingHistory struct {
+	Symbol       string `json:"symbol" bson:"symbol"`
+	Amount       string `json:"amount" bson:"amount"`
+	Asset        string `json:"asset" bson:"asset"`
+	PositionSide string `json:"positionSide,omitempty" bson:"positionSide,omitempty"`
+	PositionQty  string `json:"positionQty,omitempty" bson:"positionQty,omitempty"`
+	FundingRate  string `json:"fundingRate,omitempty" bson:"fundingRate,omitempty"`
+	Time         int64  `json:"time" bson:"time"`
 }

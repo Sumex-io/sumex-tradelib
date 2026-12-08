@@ -33,46 +33,16 @@ func (c *SpotClient) callAPI(ctx context.Context, r *utils.Request, opts ...util
 
 	r.BaseURL = c.BaseURL
 	r.TimeOffset = c.TimeOffset
-	r.TmpApi = c.apiKey
-	r.TmpSig = c.secretKey
-	r.TmpMemo = c.memo
-	opts = append(opts, createFullURL, createBody, createSign, createHeaders, createReq)
-	err = r.ParseRequest(opts...)
+	opts = append(opts, createFullURL, createBody, createSign, createHeaders, partnerHeaders(c.BrokerName, c.BrokerID, c.apiKey), createReq)
+	req, err := r.Build(ctx, c.apiKey, c.secretKey, c.memo, opts...)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
-
-	}
-
-	if c.BrokerID != "" {
-		header := http.Header{}
-		if r.Header != nil {
-			header = r.Header.Clone()
-		}
-		sf, err := utils.SignFunc(utils.KeyTypeHmacBase64)
-		if err == nil {
-			raw := fmt.Sprintf("%d%s%s", r.Timestamp, c.BrokerName, c.apiKey)
-			sign, err := sf(c.BrokerID, raw)
-			if err == nil {
-				header.Set("KC-BROKER-NAME", c.BrokerName)
-				header.Set("KC-API-PARTNER", c.BrokerName)
-				header.Set("KC-API-PARTNER-SIGN", *sign)
-				header.Set("KC-API-PARTNER-VERIFY", "True")
-				r.Header = header
-			}
-		}
 	}
 
 	c.debug("FullURL %s\n", r.FullURL)
 	c.debug("Body %s\n", r.BodyString)
 	c.debug("Sign %s\n", r.Sign)
 	c.debug("Headers %+v\n", r.Header)
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
-	if err != nil {
-		return []byte{}, &http.Header{}, err
-	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
 	c.debug("request: %#v\n", req)
 
 	res, err := r.DoFunc(req)
@@ -116,53 +86,21 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 	}
 	r.BaseURL = c.BaseURL
 	r.TimeOffset = c.TimeOffset
-	r.TmpApi = c.apiKey
-	r.TmpSig = c.secretKey
-	r.TmpMemo = c.memo
 
 	if r.Endpoint == "/api/v1/user/api-key" || r.Endpoint == "/api/v3/position/update-user-leverage" || r.Endpoint == "/api/ua/v1/unified/account/modify-leverage" {
 		r.BaseURL = "https://api.kucoin.com"
 	}
 
-	opts = append(opts, createFullURL, createBody, createSign, createHeaders, createReq)
-	err = r.ParseRequest(opts...)
+	opts = append(opts, createFullURL, createBody, createSign, createHeaders, partnerHeaders(c.BrokerName, c.BrokerID, c.apiKey), createReq)
+	req, err := r.Build(ctx, c.apiKey, c.secretKey, c.memo, opts...)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
-
-	}
-
-	if c.BrokerID != "" {
-		header := http.Header{}
-		if r.Header != nil {
-			header = r.Header.Clone()
-		}
-		sf, err := utils.SignFunc(utils.KeyTypeHmacBase64)
-		if err == nil {
-			raw := fmt.Sprintf("%d%s%s", r.Timestamp, c.BrokerName, c.apiKey)
-			sign, err := sf(c.BrokerID, raw)
-			if err == nil {
-				header.Set("KC-BROKER-NAME", c.BrokerName)
-				header.Set("KC-API-PARTNER", c.BrokerName)
-				header.Set("KC-API-PARTNER-SIGN", *sign)
-				header.Set("KC-API-PARTNER-VERIFY", "True")
-				r.Header = header
-			}
-		}
 	}
 
 	c.debug("FullURL %s\n", r.FullURL)
 	c.debug("Body %s\n", r.BodyString)
 	c.debug("Sign %s\n", r.Sign)
 	c.debug("Headers %+v\n", r.Header)
-
-	// return []byte{}, &http.Header{}, err
-
-	req, err := http.NewRequest(r.Method, r.FullURL, r.Body)
-	if err != nil {
-		return []byte{}, &http.Header{}, err
-	}
-	req = req.WithContext(ctx)
-	req.Header = r.Header
 	c.debug("request: %#v\n", req)
 
 	res, err := r.DoFunc(req)
@@ -289,4 +227,31 @@ func createHeaders(r *utils.Request) error {
 
 func createReq(r *utils.Request) error {
 	return nil
+}
+
+// partnerHeaders signs the broker headers over the request's own timestamp, so a renewed request carries fresh ones.
+func partnerHeaders(brokerName, brokerID, apiKey string) utils.RequestOption {
+	return func(r *utils.Request) error {
+		if brokerID == "" {
+			return nil
+		}
+		sf, err := utils.SignFunc(utils.KeyTypeHmacBase64)
+		if err != nil {
+			return nil
+		}
+		sign, err := sf(brokerID, fmt.Sprintf("%d%s%s", r.Timestamp, brokerName, apiKey))
+		if err != nil {
+			return nil
+		}
+		header := http.Header{}
+		if r.Header != nil {
+			header = r.Header.Clone()
+		}
+		header.Set("KC-BROKER-NAME", brokerName)
+		header.Set("KC-API-PARTNER", brokerName)
+		header.Set("KC-API-PARTNER-SIGN", *sign)
+		header.Set("KC-API-PARTNER-VERIFY", "True")
+		r.Header = header
+		return nil
+	}
 }

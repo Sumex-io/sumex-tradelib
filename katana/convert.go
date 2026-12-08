@@ -487,17 +487,37 @@ func toPosition(p katanaPosition, m Market) entity.Futures_Positions {
 		Leverage:     leverage,
 		// Katana nets one signed position per market and has no native position id; left empty
 		// rather than guessed, as the hyperliquid connector does for the same shape.
-		PositionID:       "",
-		EntryPrice:       p.EntryPrice,
-		MarkPrice:        p.MarkPrice,
-		UnRealizedProfit: p.UnrealizedPnL,
-		RealizedProfit:   p.RealizedPnL,
-		Notional:         mulAbsDecimal8(p.Quantity, p.MarkPrice),
-		HedgeMode:        false,
-		MarginMode:       "CROSS",
-		CreateTime:       p.Time,
-		UpdateTime:       p.Time,
+		PositionID:        "",
+		EntryPrice:        p.EntryPrice,
+		MarkPrice:         p.MarkPrice,
+		LiquidationPrice:  p.LiquidationPrice,
+		UnRealizedProfit:  p.UnrealizedPnL,
+		RealizedProfit:    p.RealizedPnL,
+		Notional:          mulAbsDecimal8(p.Quantity, p.MarkPrice),
+		Margin:            p.MarginRequirement,
+		MaintenanceMargin: katanaMaintenanceMargin(p, m),
+		FundingSinceOpen:  strings.TrimSpace(p.TotalFunding),
+		HedgeMode:         false,
+		MarginMode:        "CROSS",
+		CreateTime:        p.Time,
+		UpdateTime:        p.Time,
 	}
+}
+
+// katanaMaintenanceMargin follows the docs: maintenance margin fraction × |quantity| × index price.
+func katanaMaintenanceMargin(p katanaPosition, m Market) string {
+	indexPrice := p.IndexPrice
+	if strings.TrimSpace(indexPrice) == "" {
+		indexPrice = m.IndexPrice
+	}
+	if strings.TrimSpace(m.MaintenanceMarginFraction) == "" || strings.TrimSpace(indexPrice) == "" {
+		return ""
+	}
+	notional := mulAbsDecimal8(p.Quantity, indexPrice)
+	if notional == "" {
+		return ""
+	}
+	return mulAbsDecimal8(notional, m.MaintenanceMarginFraction)
 }
 
 // classifyTriggerOrder reports whether a Katana order type string (API_NOTES.md's "Order Type
@@ -717,14 +737,152 @@ func toInstrumentInfo(m Market) entity.Futures_InstrumentsInfo {
 	}
 }
 
-// toPositionHistory maps a closing katanaFill to entity.Futures_PositionsHistory. PositionID is
-// empty for the same reason as in toPosition. Funding is empty because a fill carries none — it
-// lives on GET /v1/fundingPayments, which this connector does not call.
+func closesPosition(f katanaFill) bool {
+	switch strings.ToLower(strings.TrimSpace(f.Action)) {
+	case "close", "closeandopen":
+		return true
+	case "":
+		return strings.TrimSpace(f.RealizedPnL) != ""
+	}
+	return false
+}
+
+func flipHeldSizes(fills []katanaFill) map[string]*big.Rat {
+	chrono := append([]katanaFill(nil), fills...)
+	sort.SliceStable(chrono, func(i, j int) bool {
+		if chrono[i].Time != chrono[j].Time {
+			return chrono[i].Time < chrono[j].Time
+		}
+		return chrono[i].Sequence < chrono[j].Sequence
+	})
+
+	held := make(map[string]*big.Rat)
+	record := func(f katanaFill, size *big.Rat) {
+		if qty, ok := signedFillQty(f); ok && size.Sign() > 0 && size.Cmp(new(big.Rat).Abs(qty)) < 0 && held[f.FillId] == nil {
+			held[f.FillId] = size
+		}
+	}
+
+	forward := map[string]*big.Rat{}
+	for _, f := range chrono {
+		pos := forward[f.Market]
+		delete(forward, f.Market)
+		if qty, ok := signedFillQty(f); ok && pos != nil {
+			if after := new(big.Rat).Add(pos, qty); leavesReportedPosition(after, f) {
+				if isFlip(f) {
+					record(f, new(big.Rat).Abs(pos))
+				}
+				forward[f.Market] = after
+			}
+		}
+		if isFlat(f) {
+			forward[f.Market] = new(big.Rat)
+		}
+	}
+
+	backward := map[string]*big.Rat{}
+	for i := len(chrono) - 1; i >= 0; i-- {
+		f := chrono[i]
+		after := backward[f.Market]
+		delete(backward, f.Market)
+		if isFlat(f) {
+			after = new(big.Rat)
+		}
+		qty, ok := signedFillQty(f)
+		if after == nil || !ok || !leavesReportedPosition(after, f) {
+			continue
+		}
+		if isFlip(f) {
+			record(f, new(big.Rat).Sub(new(big.Rat).Abs(qty), new(big.Rat).Abs(after)))
+		}
+		backward[f.Market] = new(big.Rat).Sub(after, qty)
+	}
+	return held
+}
+
+func leavesReportedPosition(after *big.Rat, f katanaFill) bool {
+	switch strings.ToLower(strings.TrimSpace(f.Action)) {
+	case "open", "close", "closeandopen":
+	default:
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(f.Position)) {
+	case "long":
+		return after.Sign() > 0
+	case "short":
+		return after.Sign() < 0
+	case "none":
+		return after.Sign() == 0
+	}
+	return false
+}
+
+func isFlip(f katanaFill) bool {
+	return strings.EqualFold(strings.TrimSpace(f.Action), "closeAndOpen")
+}
+
+func isFlat(f katanaFill) bool {
+	return strings.EqualFold(strings.TrimSpace(f.Position), "none")
+}
+
+func signedFillQty(f katanaFill) (*big.Rat, bool) {
+	qty, err := parseDecimalRat(f.Quantity)
+	if err != nil {
+		return nil, false
+	}
+	switch strings.ToLower(strings.TrimSpace(f.Side)) {
+	case "buy":
+		return qty, true
+	case "sell":
+		return qty.Neg(qty), true
+	}
+	return nil, false
+}
+
+// closedPart cuts a flip to the size it closed; the opening part's fee share leaves realizedPnL, net of the whole fee
+func closedPart(f katanaFill, size *big.Rat) katanaFill {
+	qty, err := parseDecimalRat(f.Quantity)
+	if size == nil || err != nil || qty.Sign() == 0 {
+		return f
+	}
+	share := new(big.Rat).Quo(size, qty)
+	scale := func(s string) string {
+		v, err := parseDecimalRat(s)
+		if err != nil {
+			return s
+		}
+		return new(big.Rat).Mul(v, share).FloatString(8)
+	}
+	out := f
+	out.Quantity = size.FloatString(8)
+	out.QuoteQuantity = scale(f.QuoteQuantity)
+	out.Fee = scale(f.Fee)
+	out.BuilderFee = scale(f.BuilderFee)
+	fee, feeErr := parseDecimalRat(f.Fee)
+	pnl, pnlErr := parseDecimalRat(f.RealizedPnL)
+	if feeErr == nil && pnlErr == nil {
+		openingFee := new(big.Rat).Mul(fee, new(big.Rat).Sub(big.NewRat(1, 1), share))
+		out.RealizedPnL = new(big.Rat).Add(pnl, openingFee).FloatString(8)
+	}
+	return out
+}
+
+// closedSide is the side a closing fill reduced; the fill's own `position` is the one left after it
+func closedSide(f katanaFill) string {
+	switch strings.ToLower(strings.TrimSpace(f.Side)) {
+	case "sell":
+		return "LONG"
+	case "buy":
+		return "SHORT"
+	}
+	return strings.ToUpper(strings.TrimSpace(f.Position))
+}
+
 func toPositionHistory(f katanaFill, leverage string) entity.Futures_PositionsHistory {
 	return entity.Futures_PositionsHistory{
 		Symbol:              f.Market,
 		PositionID:          "",
-		PositionSide:        strings.ToUpper(strings.TrimSpace(f.Position)),
+		PositionSide:        closedSide(f),
 		PositionAmt:         f.Quantity,
 		ExecutedPositionAmt: f.Quantity,
 		AvgPrice:            f.Price,
@@ -739,16 +897,25 @@ func toPositionHistory(f katanaFill, leverage string) entity.Futures_PositionsHi
 	}
 }
 
-// toUserTrade maps a katanaFill to entity.Futures_UserTrades. PositionSide comes straight off the
-// fill's own `position` field rather than being derived — Katana states it.
+// toUserTrade takes PositionSide off the fill's own `position`; a flip states no closed size: BOTH, no closeQty
 func toUserTrade(f katanaFill) entity.Futures_UserTrades {
 	side := strings.ToUpper(strings.TrimSpace(f.Side))
+	positionSide, closeQty := strings.ToUpper(strings.TrimSpace(f.Position)), ""
+	switch strings.ToLower(strings.TrimSpace(f.Action)) {
+	case "close":
+		positionSide, closeQty = closedSide(f), f.Quantity
+	case "closeandopen":
+		positionSide = string(entity.PositionSideTypeBoth)
+	case "open":
+		closeQty = "0"
+	}
 	return entity.Futures_UserTrades{
 		TradeID:         f.FillId,
 		OrderID:         f.OrderId,
 		Symbol:          f.Market,
 		Side:            side,
-		PositionSide:    strings.ToUpper(strings.TrimSpace(f.Position)),
+		PositionSide:    positionSide,
+		CloseQty:        closeQty,
 		Price:           f.Price,
 		Qty:             f.Quantity,
 		QuoteQty:        f.QuoteQuantity,

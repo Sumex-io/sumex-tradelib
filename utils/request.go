@@ -2,6 +2,7 @@ package utils
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -46,6 +47,9 @@ type Request struct {
 	TmpSig      string
 	TmpApi      string
 	TmpMemo     string
+	// Renew rebuilds the request before a retry, for venues whose signed request is single-use (a nonce)
+	// or expires (a timestamp older than the receive window).
+	Renew func() (*http.Request, error)
 }
 
 type RequestOption func(*Request) error
@@ -66,8 +70,10 @@ var defaultTransport = &http.Transport{
 	TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 }
 
+const defaultRequestTimeout = 6 * time.Second
+
 var defaultHTTPClient = &http.Client{
-	Timeout:   6 * time.Second,
+	Timeout:   defaultRequestTimeout,
 	Transport: defaultTransport,
 }
 
@@ -169,6 +175,26 @@ func (r *Request) ParseRequest(opts ...RequestOption) error {
 	return nil
 }
 
+// Build signs r into an http.Request and keeps the same build as Renew, so a retried read carries a
+// fresh timestamp: the venue rejects one older than its receive window.
+func (r *Request) Build(ctx context.Context, apiKey, secretKey, memo string, opts ...RequestOption) (*http.Request, error) {
+	baseHeader := r.Header
+	build := func() (*http.Request, error) {
+		r.Header, r.TmpApi, r.TmpSig, r.TmpMemo = baseHeader, apiKey, secretKey, memo
+		if err := r.ParseRequest(opts...); err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, r.Method, r.FullURL, r.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Header = r.Header
+		return req, nil
+	}
+	r.Renew = build
+	return build()
+}
+
 func (c *Request) ReadAllBody(r io.Reader, content string) ([]byte, error) {
 	switch strings.ToLower(content) {
 	case "gzip":
@@ -218,6 +244,20 @@ func parseRetryAfter(h string) time.Duration {
 	return 0
 }
 
+// A longer wait than this outlives the caller's timeout, so the venue's answer goes back as is.
+const maxRetryAfter = 10 * time.Second
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func fullJitter(base, max time.Duration, attempt int) time.Duration {
 	if attempt < 1 {
 		attempt = 1
@@ -234,7 +274,7 @@ func fullJitter(base, max time.Duration, attempt int) time.Duration {
 
 // doWithClient — общая обвязка запроса + ретраи для безопасных методов.
 // Ретраим ТОЛЬКО GET (HEAD по желанию), POST — не ретраим (без идемпотентности).
-func doWithClient(client *http.Client, req *http.Request) (*http.Response, error) {
+func doWithClient(client *http.Client, req *http.Request, renew func() (*http.Request, error)) (*http.Response, error) {
 	// гарантируем gzip по умолчанию
 	if req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "gzip")
@@ -254,12 +294,22 @@ func doWithClient(client *http.Client, req *http.Request) (*http.Response, error
 
 	var lastNetErr error
 	for a := 1; a <= attempts; a++ {
+		if a > 1 && renew != nil {
+			fresh, err := renew()
+			if err != nil {
+				return nil, err
+			}
+			fresh.Header.Set("Accept-Encoding", req.Header.Get("Accept-Encoding"))
+			req = fresh
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {
-			if retryable && a < attempts && isNetErr(err) {
+			if retryable && a < attempts && req.Context().Err() == nil && isNetErr(err) {
 				lastNetErr = err
-				time.Sleep(fullJitter(baseDelay, maxDelay, a))
+				if sleepErr := sleepCtx(req.Context(), fullJitter(baseDelay, maxDelay, a)); sleepErr != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, err
@@ -273,12 +323,17 @@ func doWithClient(client *http.Client, req *http.Request) (*http.Response, error
 		if retryable && a < attempts && shouldRetryStatus(resp.StatusCode) {
 			delay := fullJitter(baseDelay, maxDelay, a)
 			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				if ra > maxRetryAfter {
+					return resp, nil
+				}
 				delay = ra
 			}
 
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			time.Sleep(delay)
+			if err := sleepCtx(req.Context(), delay); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -302,12 +357,22 @@ func (c *Request) DoFunc(req *http.Request) (*http.Response, error) {
 			log.Println("DoFunc: invalid proxy:", err)
 		} else {
 			client := &http.Client{
-				Timeout:   6 * time.Second,
+				Timeout:   defaultRequestTimeout,
 				Transport: cloneDefaultTransportWithProxy(proxyURL),
 			}
-			return doWithClient(client, req)
+			return doWithClient(withHostTimeout(client, req.URL), req, c.Renew)
 		}
 	}
 
-	return doWithClient(defaultHTTPClient, req)
+	return doWithClient(withHostTimeout(defaultHTTPClient, req.URL), req, c.Renew)
+}
+
+func withHostTimeout(client *http.Client, u *url.URL) *http.Client {
+	timeout, ok := requestTimeouts[u.Scheme+"://"+u.Host]
+	if !ok || client.Timeout == timeout {
+		return client
+	}
+	c := *client
+	c.Timeout = timeout
+	return &c
 }

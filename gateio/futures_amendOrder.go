@@ -16,6 +16,7 @@ type futures_amendOrder struct {
 
 	settle   *string
 	symbol   *string
+	side     *entity.SideType
 	orderID  *string
 	newSize  *string
 	newPrice *string
@@ -23,6 +24,11 @@ type futures_amendOrder struct {
 
 func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
 	s.symbol = &symbol
+	return s
+}
+
+func (s *futures_amendOrder) Side(side entity.SideType) *futures_amendOrder {
+	s.side = &side
 	return s
 }
 
@@ -59,17 +65,7 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		r.Endpoint = strings.Replace(r.Endpoint, "{order_id}", *s.orderID, 1)
 	}
 
-	m := utils.Params{}
-
-	if s.newSize != nil {
-		m["size"] = *s.newSize
-	}
-
-	if s.newPrice != nil {
-		m["price"] = *s.newPrice
-	}
-
-	r.SetFormParams(m)
+	r.SetFormParams(s.buildBody())
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
@@ -84,4 +80,26 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return s.convert.convertPlaceOrder(answ), nil
+}
+
+// Gate rejects an amend whose size sign differs from the order's side, so SELL sizes go out negative like on place.
+func (s *futures_amendOrder) buildBody() utils.Params {
+	m := utils.Params{}
+	if s.newSize != nil {
+		if size := strings.TrimSpace(*s.newSize); size != "" {
+			if s.side != nil {
+				size = strings.TrimLeft(size, "+-")
+				if strings.EqualFold(string(*s.side), string(entity.SideTypeSell)) {
+					size = "-" + size
+				}
+			}
+			m["size"] = size
+		}
+	}
+	if s.newPrice != nil {
+		if price := strings.TrimSpace(*s.newPrice); price != "" {
+			m["price"] = price
+		}
+	}
+	return m
 }

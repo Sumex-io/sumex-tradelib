@@ -113,4 +113,35 @@ type hlFrontendOpenOrderFutures struct {
 	TriggerCondition string `json:"triggerCondition"`
 	TriggerPx        string `json:"triggerPx"`
 	IsPositionTpsl   bool   `json:"isPositionTpsl"`
+
+	// TP/SL legs of a pending entry; HL also lists each of them as a standalone trigger order.
+	Children []hlFrontendOpenOrderFutures `json:"children"`
+}
+
+func (o hlFrontendOpenOrderFutures) triggerKind() (isTP, isSL bool) {
+	if !o.IsTrigger {
+		return false, false
+	}
+	rawType := strings.ToUpper(strings.TrimSpace(o.OrderType))
+	cond := strings.ToUpper(strings.TrimSpace(o.TriggerCondition))
+	isTP = strings.Contains(rawType, "TAKE PROFIT")
+	isSL = strings.Contains(rawType, "STOP")
+	if !isTP && !isSL {
+		isTP = strings.Contains(cond, "PRICE ABOVE") || strings.Contains(cond, "TP") || strings.Contains(cond, "TAKE")
+		isSL = !isTP && (strings.Contains(cond, "PRICE BELOW") || strings.Contains(cond, "SL"))
+	}
+	return isTP, isSL
+}
+
+func (o hlFrontendOpenOrderFutures) attachedTpSl() (tp, sl string) {
+	for _, child := range o.Children {
+		isTP, isSL := child.triggerKind()
+		switch {
+		case isTP && tp == "":
+			tp = utils.PriceOrEmpty(child.TriggerPx)
+		case isSL && sl == "":
+			sl = utils.PriceOrEmpty(child.TriggerPx)
+		}
+	}
+	return tp, sl
 }

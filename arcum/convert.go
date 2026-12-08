@@ -294,8 +294,8 @@ func toInstrumentInfo(s symbolRow) (entity.Futures_InstrumentsInfo, error) {
 // that is what an order can use. The row is returned even at a zero holding, since a user
 // trading on other collateral still has PnL and free collateral there.
 //
-// Any other token's row is its holding. Orderly caps withdrawing it by the free collateral, which
-// a per-token figure cannot express, so its Available is the holding too.
+// Any other token's row is its holding, and its Available the part of it the free collateral still
+// backs (see withdrawableShare): margin in use and a USDC loss both draw on that collateral.
 func toBalance(h holdingsResponse, p positionsResponse) []entity.FuturesBalance {
 	usdc := new(big.Rat)
 	var others []entity.FuturesBalance
@@ -316,10 +316,14 @@ func toBalance(h holdingsResponse, p positionsResponse) []entity.FuturesBalance 
 	}
 
 	equity := new(big.Rat).Set(usdc)
+	crossUSDC := new(big.Rat).Set(usdc)
 	unrealized := new(big.Rat)
 	for _, row := range p.Rows {
 		if u, ok := parseRat(row.UnsettledPnl.String()); ok {
 			equity.Add(equity, u)
+			if row.MarginMode != "ISOLATED" {
+				crossUSDC.Add(crossUSDC, u)
+			}
 		}
 		if row.MarginMode == "ISOLATED" {
 			if m, ok := parseRat(row.Margin.String()); ok {
@@ -328,6 +332,12 @@ func toBalance(h holdingsResponse, p positionsResponse) []entity.FuturesBalance 
 		}
 		if u, ok := parseRat(unrealizedPnl(row.PositionQty.String(), row.MarkPrice.String(), row.AverageOpenPrice.String())); ok {
 			unrealized.Add(unrealized, u)
+		}
+	}
+	share := withdrawableShare(p, crossUSDC)
+	for i := range others {
+		if amount, ok := parseRat(others[i].Balance); ok && share != nil {
+			others[i].Available = ratString(new(big.Rat).Mul(amount, share))
 		}
 	}
 	upnl := ratString(unrealized)
@@ -340,6 +350,26 @@ func toBalance(h holdingsResponse, p positionsResponse) []entity.FuturesBalance 
 	}}, others...)
 }
 
+// withdrawableShare is free_collateral over the collateral value of the non-USDC tokens
+// (total_collateral_value less the USDC holding and cross unsettled PnL), clamped to [0, 1]. With one such token it is
+// exactly the fraction of its holding that can leave; nil when perp-api left either figure out.
+func withdrawableShare(p positionsResponse, crossUSDC *big.Rat) *big.Rat {
+	free, ok1 := parseRat(p.FreeCollateral.String())
+	total, ok2 := parseRat(p.TotalCollateralValue.String())
+	if !ok1 || !ok2 {
+		return nil
+	}
+	others := new(big.Rat).Sub(total, crossUSDC)
+	if others.Sign() <= 0 || free.Sign() <= 0 {
+		return new(big.Rat)
+	}
+	share := new(big.Rat).Quo(free, others)
+	if share.Cmp(big.NewRat(1, 1)) > 0 {
+		return big.NewRat(1, 1)
+	}
+	return share
+}
+
 func toPosition(p positionRow) entity.Futures_Positions {
 	qty := p.PositionQty.String()
 	side := "LONG"
@@ -347,6 +377,16 @@ func toPosition(p positionRow) entity.Futures_Positions {
 		side = "SHORT"
 	}
 	ts := p.Timestamp.int64()
+	notional := mulAbs(qty, p.MarkPrice.String())
+	margin := p.Margin.String()
+	if normalizeMarginMode(p.MarginMode) != "ISOLATED" || isZero(margin) {
+		margin = mulAbs(notional, p.IMR.String())
+	}
+	liq := p.EstLiqPrice.String()
+	// 0 is perp-api's "no liquidation price at the current collateral".
+	if isZero(liq) {
+		liq = ""
+	}
 	return entity.Futures_Positions{
 		Symbol:       p.Symbol,
 		PositionSide: side,
@@ -359,12 +399,15 @@ func toPosition(p positionRow) entity.Futures_Positions {
 		UnRealizedProfit: unrealizedPnl(qty, p.MarkPrice.String(), p.AverageOpenPrice.String()),
 		// Orderly reports realized PnL only per closed position (position history), not on an
 		// open one; left empty rather than reported as a misleading zero.
-		RealizedProfit: "",
-		Notional:       mulAbs(qty, p.MarkPrice.String()),
-		HedgeMode:      false,
-		MarginMode:     normalizeMarginMode(p.MarginMode),
-		CreateTime:     ts,
-		UpdateTime:     ts,
+		RealizedProfit:    "",
+		Notional:          notional,
+		LiquidationPrice:  liq,
+		Margin:            margin,
+		MaintenanceMargin: mulAbs(notional, p.MMR.String()),
+		HedgeMode:         false,
+		MarginMode:        normalizeMarginMode(p.MarginMode),
+		CreateTime:        ts,
+		UpdateTime:        ts,
 	}
 }
 
@@ -472,6 +515,7 @@ func toAlgoOrders(root algoOrderRow) []entity.Futures_OrdersList {
 			row.Price = root.Price.String()
 			row.PositionSide = derivePositionSide(row.Side, false)
 			row.Type = normalizeOrderType(root.Type)
+			row.TakeProfitPrice, row.StopLossPrice = bracketTpSl(root)
 			return []entity.Futures_OrdersList{row}
 		}
 		// The entry has been placed; what remains open is the position TP/SL.
@@ -488,6 +532,25 @@ func toAlgoOrders(root algoOrderRow) []entity.Futures_OrdersList {
 		log.Printf("arcum: open algo order %s of type %q not listed", rootID, root.AlgoType)
 		return nil
 	}
+}
+
+// bracketTpSl reads the levels of a bracket's TP/SL legs, which wait inactive until the entry fills.
+func bracketTpSl(root algoOrderRow) (tp, sl string) {
+	for _, group := range root.ChildOrders {
+		for _, leg := range group.ChildOrders {
+			price := leg.TriggerPrice.String()
+			if isZero(price) {
+				continue
+			}
+			switch {
+			case strings.EqualFold(leg.AlgoType, "TAKE_PROFIT") && tp == "":
+				tp = price
+			case strings.EqualFold(leg.AlgoType, "STOP_LOSS") && sl == "":
+				sl = price
+			}
+		}
+	}
+	return tp, sl
 }
 
 func (a algoOrderRow) isLive() bool { return a.IsActivated == nil || bool(*a.IsActivated) }
@@ -516,6 +579,85 @@ func toOrderHistory(o orderRow) entity.Futures_OrdersHistory {
 		CreateTime:     o.CreatedTime.int64(),
 		UpdateTime:     o.UpdatedTime.int64(),
 	}
+}
+
+// toAlgoHistory reports a completed algo order as the orders it stood for, under the ids the
+// open-orders list gave them: a bracket entry or a stop order under algoOrderRef(root), in any
+// final state since the user placed it; a TP/SL leg under its group's id, only once it fired, since
+// a leg cancelled or dropped with its sibling never became an order. A bracket's group is listed as
+// its own root once the entry fills, so seen drops a leg met twice.
+func toAlgoHistory(root algoOrderRow, seen map[string]bool) []entity.Futures_OrdersHistory {
+	row := func(n algoOrderRow) entity.Futures_OrdersHistory {
+		side := strings.ToUpper(strings.TrimSpace(n.Side))
+		if side == "" {
+			side = strings.ToUpper(strings.TrimSpace(root.Side))
+		}
+		return entity.Futures_OrdersHistory{
+			Symbol:        root.Symbol,
+			OrderID:       algoOrderRef(root.AlgoOrderID.String()),
+			ClientOrderID: string(root.ClientOrderID),
+			Side:          side,
+			PositionSize:  n.Quantity.String(),
+			ExecutedSize:  n.ExecutedQty.String(),
+			Price:         n.Price.String(),
+			ExecutedPrice: n.AvgExecPrice.String(),
+			Fee:           n.TotalFee.String(),
+			FeeAsset:      n.FeeAsset,
+			Status:        strings.ToUpper(strings.TrimSpace(n.AlgoStatus)),
+			MarginMode:    normalizeMarginMode(root.MarginMode),
+			CreateTime:    n.CreatedTime.int64(),
+			UpdateTime:    n.UpdatedTime.int64(),
+		}
+	}
+	var out []entity.Futures_OrdersHistory
+	var legs func(group algoOrderRow)
+	legs = func(group algoOrderRow) {
+		for _, leg := range group.ChildOrders {
+			isTakeProfit := strings.EqualFold(leg.AlgoType, "TAKE_PROFIT")
+			if !isTakeProfit && !strings.EqualFold(leg.AlgoType, "STOP_LOSS") {
+				legs(leg)
+				continue
+			}
+			id := leg.AlgoOrderID.String()
+			if !bool(leg.IsTriggered) || seen[id] {
+				continue
+			}
+			seen[id] = true
+			r := row(leg)
+			r.OrderID = group.AlgoOrderID.String()
+			r.ClientOrderID = string(group.ClientOrderID)
+			if isZero(leg.Quantity.String()) {
+				r.PositionSize = leg.ExecutedQty.String()
+			}
+			r.Price = leg.TriggerPrice.String()
+			r.PositionSide = derivePositionSide(r.Side, true)
+			r.Type = triggerOrderType(isTakeProfit, leg.Type)
+			r.TpOrder, r.SlOrder, r.ReduceOnly = isTakeProfit, !isTakeProfit, true
+			if t := leg.TriggerTime.int64(); t > 0 {
+				r.CreateTime = t
+			}
+			out = append(out, r)
+		}
+	}
+
+	switch strings.ToUpper(root.AlgoType) {
+	case "BRACKET":
+		r := row(root)
+		r.PositionSide = derivePositionSide(r.Side, false)
+		r.Type = normalizeOrderType(root.Type)
+		out = append(out, r)
+		legs(root)
+	case "STOP":
+		r := row(root)
+		r.Price = root.TriggerPrice.String()
+		r.PositionSide = derivePositionSide(r.Side, root.ReduceOnly)
+		r.Type = triggerOrderType(false, root.Type)
+		r.ReduceOnly = root.ReduceOnly
+		out = append(out, r)
+	case "TP_SL", "POSITIONAL_TP_SL":
+		legs(root)
+	}
+	return out
 }
 
 func toPositionHistory(p positionHistoryRow) entity.Futures_PositionsHistory {
