@@ -304,9 +304,15 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			TpOrder:       item.TpOrder,
 			SlOrder:       item.SlOrder,
 			ReduceOnly:    reduceOnly,
+			TpSlHidden:    hasHiddenTpSl(item),
 		})
 	}
 	return res
+}
+
+// hasHiddenTpSl: an order placed through st-orders keeps stopPriceType with no stop of its own; its TP/SL prices are not returned.
+func hasHiddenTpSl(o futures_orderList) bool {
+	return o.Stop == "" && o.StopPriceType != "" && !o.TpOrder && !o.SlOrder && !o.CloseOrder
 }
 
 // KuCoin clamps an unreachable long liquidation to the minimum price; 0 is how every venue says "none".

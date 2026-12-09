@@ -22,6 +22,20 @@ type futures_amendOrder struct {
 	newSize       *string
 	newPrice      *string
 	clientOrderID *string
+	newTpPrice    *string
+	newSlPrice    *string
+}
+
+// NewTpPrice changes the take-profit attached to the order; "0" removes it.
+func (s *futures_amendOrder) NewTpPrice(v string) *futures_amendOrder {
+	s.newTpPrice = &v
+	return s
+}
+
+// NewSlPrice changes the stop-loss attached to the order; "0" removes it.
+func (s *futures_amendOrder) NewSlPrice(v string) *futures_amendOrder {
+	s.newSlPrice = &v
+	return s
 }
 
 func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
@@ -56,7 +70,8 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.orderID == nil || strings.TrimSpace(*s.orderID) == "" {
 		return nil, fmt.Errorf("bingx futures amendOrder: orderID is required")
 	}
-	if s.newPrice == nil || strings.TrimSpace(*s.newPrice) == "" {
+	changesTpSl := s.newTpPrice != nil || s.newSlPrice != nil
+	if !changesTpSl && (s.newPrice == nil || strings.TrimSpace(*s.newPrice) == "") {
 		return nil, fmt.Errorf("bingx futures amendOrder: newPrice is required")
 	}
 	symbol := strings.TrimSpace(*s.symbol)
@@ -96,6 +111,10 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	} else if size, err = remainingQty(o.OrigQty, o.ExecutedQty); err != nil {
 		return nil, fmt.Errorf("bingx futures amendOrder: order %s: %w", orderID, err)
 	}
+	price := strings.TrimSpace(o.Price)
+	if s.newPrice != nil && strings.TrimSpace(*s.newPrice) != "" {
+		price = strings.TrimSpace(*s.newPrice)
+	}
 	positionSide := strings.ToUpper(strings.TrimSpace(o.PositionSide))
 	if positionSide == "" {
 		positionSide = string(entity.PositionSideTypeBoth)
@@ -106,17 +125,17 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	place.Symbol(symbol).
 		Side(entity.SideType(strings.ToUpper(o.Side))).
 		Size(size).
-		Price(strings.TrimSpace(*s.newPrice)).
+		Price(price).
 		OrderType(entity.OrderTypeLimit).
 		HedgeMode(hedge).
 		PositionSide(entity.PositionSideType(positionSide))
 	if !hedge && o.ReduceOnly {
 		place.Reduce(true)
 	}
-	if tp := o.TakeProfit.price(); tp != "" {
+	if tp := utils.TpSlAfterAmend(o.TakeProfit.price(), s.newTpPrice); tp != "" {
 		place.TpPrice(tp)
 	}
-	if sl := o.StopLoss.price(); sl != "" {
+	if sl := utils.TpSlAfterAmend(o.StopLoss.price(), s.newSlPrice); sl != "" {
 		place.SlPrice(sl)
 	}
 	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {

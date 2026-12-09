@@ -25,6 +25,21 @@ type futures_amendOrder struct {
 	isTpSl   *bool
 	isTp     *bool
 	isSl     *bool
+
+	newTpPrice *string
+	newSlPrice *string
+}
+
+// NewTpPrice changes the take-profit attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewTpPrice(v string) *futures_amendOrder {
+	s.newTpPrice = &v
+	return s
+}
+
+// NewSlPrice changes the stop-loss attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewSlPrice(v string) *futures_amendOrder {
+	s.newSlPrice = &v
+	return s
 }
 
 func (s *futures_amendOrder) IsTpSl(v bool) *futures_amendOrder {
@@ -65,6 +80,9 @@ func (s *futures_amendOrder) NewPrice(newPrice string) *futures_amendOrder {
 func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
 	if amendIsTrue(s.isTp) || amendIsTrue(s.isSl) || amendIsTrue(s.isTpSl) {
 		return s.doAlgo(ctx, opts...)
+	}
+	if s.newTpPrice != nil || s.newSlPrice != nil {
+		return s.doAttached(ctx, opts...)
 	}
 
 	r := &utils.Request{
@@ -110,6 +128,115 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return res, errors.New(answ.Result[0].SMsg)
 	}
 	return s.convert.convertPlaceOrder(answ.Result), nil
+}
+
+// doAttached amends the TP/SL attached to a pending order: OKX takes it on amend-order, keyed by attachAlgoId.
+func (s *futures_amendOrder) doAttached(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
+	instID, ordID := amendTrimmed(s.symbol), amendTrimmed(s.orderID)
+	if instID == "" || ordID == "" {
+		return res, errors.New("okx amendOrder(attached TP/SL): instId and ordId required")
+	}
+	order, err := s.pendingOrder(ctx, instID, ordID, opts...)
+	if err != nil {
+		return res, err
+	}
+	attach, err := attachedAmend(ordID, order.AttachAlgoOrds, s.newTpPrice, s.newSlPrice)
+	if err != nil {
+		return res, err
+	}
+	j, err := json.Marshal([]map[string]string{attach})
+	if err != nil {
+		return res, err
+	}
+
+	// amend-order needs newPx or newSz; the order's own price leaves it where it is.
+	m := utils.Params{"instId": instID, "ordId": ordID, "attachAlgoOrds": string(j)}
+	if v := amendTrimmed(s.newPrice); v != "" {
+		m["newPx"] = v
+	} else {
+		m["newPx"] = order.Px
+	}
+	if v := amendTrimmed(s.newSize); v != "" {
+		m["newSz"] = v
+	}
+	r := &utils.Request{Method: http.MethodPost, Endpoint: "/api/v5/trade/amend-order", SecType: utils.SecTypeSigned}
+	r.SetFormParams(m)
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return res, err
+	}
+	var answ struct {
+		Result []placeOrder_Response `json:"data"`
+	}
+	if err = json.Unmarshal(data, &answ); err != nil {
+		return res, err
+	}
+	if len(answ.Result) == 0 {
+		return res, errors.New("Zero Answer")
+	}
+	if answ.Result[0].SCode != "0" {
+		return res, errors.New(answ.Result[0].SMsg)
+	}
+	return s.convert.convertPlaceOrder(answ.Result), nil
+}
+
+func (s *futures_amendOrder) pendingOrder(ctx context.Context, instID, ordID string, opts ...utils.RequestOption) (futures_orderList, error) {
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/api/v5/trade/order", SecType: utils.SecTypeSigned}
+	r.SetParams(utils.Params{"instId": instID, "ordId": ordID})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return futures_orderList{}, err
+	}
+	var answ struct {
+		Result []futures_orderList `json:"data"`
+	}
+	if err = json.Unmarshal(data, &answ); err != nil {
+		return futures_orderList{}, err
+	}
+	if len(answ.Result) == 0 {
+		return futures_orderList{}, fmt.Errorf("okx amendOrder(attached TP/SL): order %s not found", ordID)
+	}
+	o := answ.Result[0]
+	if o.State != "live" && o.State != "partially_filled" {
+		return futures_orderList{}, fmt.Errorf("okx amendOrder(attached TP/SL): order %s is %s, not pending", ordID, o.State)
+	}
+	return o, nil
+}
+
+// attachedAmend builds the attachAlgoOrds entry: a trigger of 0 deletes a leg, a new leg needs its trigger price type.
+func attachedAmend(ordID string, algos []futures_orderList_attachAlgoOrds, newTp, newSl *string) (map[string]string, error) {
+	if len(algos) == 0 {
+		return nil, fmt.Errorf("okx amendOrder(attached TP/SL): order %s has no attached TP/SL", ordID)
+	}
+	if len(algos) > 1 {
+		return nil, fmt.Errorf("okx amendOrder(attached TP/SL): order %s has %d attached TP/SL orders, only one is supported", ordID, len(algos))
+	}
+	a := algos[0]
+	out := map[string]string{"attachAlgoId": a.AttachAlgoId}
+	leg := func(change *string, current, triggerKey, ordKey, typeKey string) {
+		if change == nil {
+			return
+		}
+		next := utils.TpSlAfterAmend(current, change)
+		switch {
+		case next == "" && utils.PriceOrEmpty(current) == "":
+		case next == "":
+			out[triggerKey] = "0"
+		default:
+			out[triggerKey] = next
+			out[ordKey] = "-1"
+			if utils.PriceOrEmpty(current) == "" {
+				out[typeKey] = "last"
+			}
+		}
+	}
+	leg(newTp, a.TpTriggerPx, "newTpTriggerPx", "newTpOrdPx", "newTpTriggerPxType")
+	leg(newSl, a.SlTriggerPx, "newSlTriggerPx", "newSlOrdPx", "newSlTriggerPxType")
+	if len(out) == 1 {
+		return nil, fmt.Errorf("okx amendOrder(attached TP/SL): nothing to change on order %s", ordID)
+	}
+	return out, nil
 }
 
 // doAlgo amends a conditional TP/SL placed via /trade/order-algo; newPrice is the new trigger price.

@@ -25,6 +25,20 @@ type futures_amendOrder struct {
 	newPrice      *string
 	clientOrderID *string
 	reduce        *bool
+	newTpPrice    *string
+	newSlPrice    *string
+}
+
+// NewTpPrice changes the take-profit attached to the order; "0" removes it.
+func (s *futures_amendOrder) NewTpPrice(v string) *futures_amendOrder {
+	s.newTpPrice = &v
+	return s
+}
+
+// NewSlPrice changes the stop-loss attached to the order; "0" removes it.
+func (s *futures_amendOrder) NewSlPrice(v string) *futures_amendOrder {
+	s.newSlPrice = &v
+	return s
 }
 
 func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
@@ -72,7 +86,8 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.orderID == nil || strings.TrimSpace(*s.orderID) == "" {
 		return nil, fmt.Errorf("hyperliquid futures amendOrder: orderID is required")
 	}
-	if s.newPrice == nil || strings.TrimSpace(*s.newPrice) == "" {
+	changesTpSl := s.newTpPrice != nil || s.newSlPrice != nil
+	if !changesTpSl && (s.newPrice == nil || strings.TrimSpace(*s.newPrice) == "") {
 		return nil, fmt.Errorf("hyperliquid futures amendOrder: newPrice is required")
 	}
 
@@ -93,6 +108,12 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	size, err := s.sizeToPlace(oid, open)
 	if err != nil {
 		return nil, err
+	}
+	if changesTpSl {
+		if open == nil {
+			return nil, fmt.Errorf("hyperliquid futures amendOrder: order %d is not open", oid)
+		}
+		return s.replaceWithTpsl(ctx, asset, *open, size, opts...)
 	}
 	if open != nil {
 		if tp, sl := open.attachedTpSl(); tp != "" || sl != "" {
@@ -264,11 +285,16 @@ func (s *futures_amendOrder) openOrder(ctx context.Context, oid int64, opts ...u
 
 func (s *futures_amendOrder) replaceWithTpsl(ctx context.Context, asset int, parent hlFrontendOpenOrderFutures, size string, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
 	tp, sl := parent.attachedTpSl()
+	tp, sl = utils.TpSlAfterAmend(tp, s.newTpPrice), utils.TpSlAfterAmend(sl, s.newSlPrice)
+	price := strings.TrimSpace(parent.LimitPx)
+	if s.newPrice != nil && strings.TrimSpace(*s.newPrice) != "" {
+		price = strings.TrimSpace(*s.newPrice)
+	}
 	place := &futures_placeOrder{callAPI: s.callAPI}
 	place.Symbol(strings.TrimSpace(*s.symbol)).
 		Side(*s.side).
 		Size(size).
-		Price(strings.TrimSpace(*s.newPrice)).
+		Price(price).
 		OrderType(entity.OrderTypeLimit).
 		Reduce(parent.ReduceOnly)
 	if s.reduce != nil {

@@ -3,7 +3,9 @@ package gateio
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -20,6 +22,28 @@ type futures_amendOrder struct {
 	orderID  *string
 	newSize  *string
 	newPrice *string
+
+	newTpPrice    *string
+	newSlPrice    *string
+	clientOrderID *string
+}
+
+// NewTpPrice changes the take-profit attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewTpPrice(v string) *futures_amendOrder {
+	s.newTpPrice = &v
+	return s
+}
+
+// NewSlPrice changes the stop-loss attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewSlPrice(v string) *futures_amendOrder {
+	s.newSlPrice = &v
+	return s
+}
+
+// ClientOrderID names the replacement when the order has to be re-placed.
+func (s *futures_amendOrder) ClientOrderID(v string) *futures_amendOrder {
+	s.clientOrderID = &v
+	return s
 }
 
 func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
@@ -48,6 +72,9 @@ func (s *futures_amendOrder) NewPrice(newPrice string) *futures_amendOrder {
 }
 
 func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
+	if s.newTpPrice != nil || s.newSlPrice != nil {
+		return s.replaceWithTpSl(ctx, opts...)
+	}
 	r := &utils.Request{
 		Method:   http.MethodPut,
 		Endpoint: "/api/v4/futures/{settle}/orders/{order_id}",
@@ -102,4 +129,85 @@ func (s *futures_amendOrder) buildBody() utils.Params {
 		}
 	}
 	return m
+}
+
+// replaceWithTpSl re-places the order: Gate's amend takes only size and price, the attached TP/SL is fixed at placement.
+func (s *futures_amendOrder) replaceWithTpSl(ctx context.Context, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
+	orderID := strings.TrimSpace(amendValue(s.orderID))
+	if orderID == "" {
+		return nil, fmt.Errorf("gateio futures amendOrder: orderID is required")
+	}
+	settle := "usdt"
+	if s.settle != nil && strings.TrimSpace(*s.settle) != "" {
+		settle = strings.TrimSpace(*s.settle)
+	}
+
+	r := &utils.Request{Method: http.MethodGet, Endpoint: "/api/v4/futures/" + settle + "/orders/" + orderID, SecType: utils.SecTypeSigned}
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	var o futures_orderList
+	if err := json.Unmarshal(data, &o); err != nil {
+		return nil, err
+	}
+	if o.Status != "open" {
+		return nil, fmt.Errorf("gateio futures amendOrder: order %s is %s, not open", orderID, o.Status)
+	}
+	if o.Is_close || o.AutoSize != "" {
+		return nil, fmt.Errorf("gateio futures amendOrder: order %s closes the position, its TP/SL cannot be changed", orderID)
+	}
+
+	side := entity.SideTypeBuy
+	if o.Size < 0 {
+		side = entity.SideTypeSell
+	}
+	size := strings.TrimLeft(strings.TrimSpace(amendValue(s.newSize)), "+-")
+	if size == "" {
+		left := o.Left
+		if left < 0 {
+			left = -left
+		}
+		if left == 0 {
+			return nil, fmt.Errorf("gateio futures amendOrder: order %s has nothing left open", orderID)
+		}
+		size = strconv.FormatInt(left, 10)
+	}
+	price := strings.TrimSpace(amendValue(s.newPrice))
+	if price == "" {
+		price = o.Price
+	}
+
+	place := &futures_placeOrder{callAPI: s.callAPI, convert: s.convert, settle: &settle}
+	place.Symbol(o.Contract).
+		Side(side).
+		Size(size).
+		Price(price).
+		OrderType(entity.OrderTypeLimit).
+		Reduce(o.IsReduceOnly)
+	if tp := utils.TpSlAfterAmend(o.TpTrigger, s.newTpPrice); tp != "" {
+		place.TpPrice(tp)
+	}
+	if sl := utils.TpSlAfterAmend(o.SlTrigger, s.newSlPrice); sl != "" {
+		place.SlPrice(sl)
+	}
+	if v := strings.TrimSpace(amendValue(s.clientOrderID)); v != "" {
+		place.ClientOrderID(v)
+	}
+
+	if _, err := (&futures_cancelOrder{callAPI: s.callAPI, convert: s.convert}).Settle(settle).OrderID(orderID).Do(ctx, opts...); err != nil {
+		return nil, err
+	}
+	res, err := place.Do(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("gateio futures amendOrder: order %s was canceled but its replacement failed: %w", orderID, err)
+	}
+	return res, nil
+}
+
+func amendValue(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }

@@ -25,3 +25,11 @@ func DeriveTPFromOpenOrders(openOrders []entity.Futures_OrdersList, symbol, posS
 	}
 	return 0
 }
+
+// TpSlAfterAmend is the leg an amend leaves on an order: nil keeps current, "0" removes it, a price replaces it.
+func TpSlAfterAmend(current string, change *string) string {
+	if change == nil {
+		return PriceOrEmpty(current)
+	}
+	return PriceOrEmpty(*change)
+}

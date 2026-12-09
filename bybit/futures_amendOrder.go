@@ -19,6 +19,21 @@ type futures_amendOrder struct {
 	orderID  *string
 	newSize  *string
 	newPrice *string
+
+	newTpPrice *string
+	newSlPrice *string
+}
+
+// NewTpPrice changes the take-profit attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewTpPrice(v string) *futures_amendOrder {
+	s.newTpPrice = &v
+	return s
+}
+
+// NewSlPrice changes the stop-loss attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewSlPrice(v string) *futures_amendOrder {
+	s.newSlPrice = &v
+	return s
 }
 
 func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
@@ -76,6 +91,22 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	if s.newPrice != nil && strings.TrimSpace(*s.newPrice) != "" {
 		m["price"] = strings.TrimSpace(*s.newPrice)
 	}
+
+	// Bybit wants the trigger type when a leg is set on an order that had none; LastPrice is what place uses.
+	setLeg := func(change *string, priceKey, triggerKey string) {
+		if change == nil {
+			return
+		}
+		if v := utils.PriceOrEmpty(*change); v != "" {
+			m[priceKey] = v
+			m[triggerKey] = "LastPrice"
+			m["tpslMode"] = "Partial"
+		} else {
+			m[priceKey] = "0"
+		}
+	}
+	setLeg(s.newTpPrice, "takeProfit", "tpTriggerBy")
+	setLeg(s.newSlPrice, "stopLoss", "slTriggerBy")
 
 	r.SetFormParams(m)
 
