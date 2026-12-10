@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -226,8 +227,9 @@ type algoHistoryEntry struct {
 }
 
 var (
-	algoHistoryMu    sync.Mutex
-	algoHistoryCache = map[string]algoHistoryEntry{}
+	algoHistoryMu     sync.Mutex
+	algoHistoryCache  = map[string]algoHistoryEntry{}
+	algoHistoryFlight utils.Flight[[]futures_algoOrderHistory]
 )
 
 func (s *futures_ordersHistory) fetchAlgoHistory(ctx context.Context, filled []futures_ordersHistory_Response, opts ...utils.RequestOption) ([]futures_algoOrderHistory, error) {
@@ -260,6 +262,16 @@ func (s *futures_ordersHistory) fetchAlgoHistory(ctx context.Context, filled []f
 		}
 	}
 
+	if key == "" {
+		return s.readAlgoHistory(ctx, m, key, opts...)
+	}
+	return algoHistoryFlight.Do(ctx, key, func(ctx context.Context) ([]futures_algoOrderHistory, error) {
+		return s.readAlgoHistory(ctx, m, key, opts...)
+	})
+}
+
+func (s *futures_ordersHistory) readAlgoHistory(ctx context.Context, m utils.Params, key string, opts ...utils.RequestOption) ([]futures_algoOrderHistory, error) {
+	m = maps.Clone(m)
 	// A TP/SL attached to an order becomes an oco algo once that order fills.
 	var rows []futures_algoOrderHistory
 	for _, ordType := range []string{"conditional", "oco"} {

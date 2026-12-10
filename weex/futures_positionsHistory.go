@@ -107,8 +107,12 @@ func (s *futures_positionsHistory) markLiquidations(ctx context.Context, out []e
 	if len(out) == 0 {
 		return
 	}
+	end = incomeEndTime(end)
 	if end-start > weexIncomeMaxRangeMs {
 		start = end - weexIncomeMaxRangeMs
+	}
+	if start > end {
+		return
 	}
 
 	billTimes := make(map[string][]int64)
@@ -147,6 +151,11 @@ func (s *futures_positionsHistory) markLiquidations(ctx context.Context, out []e
 			}
 		}
 	}
+}
+
+// account/income rejects an endTime in the future (code -1142), and the site asks up to the end of today.
+func incomeEndTime(end int64) int64 {
+	return min(end, time.Now().UnixMilli())
 }
 
 type futures_income_Response struct {

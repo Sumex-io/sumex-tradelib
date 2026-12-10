@@ -25,7 +25,8 @@ var (
 	symbolConfigMu    sync.Mutex
 	symbolConfigCache = map[string]symbolConfigEntry{}
 	// bumped by every forget, so a read begun before a change cannot cache what it saw
-	symbolConfigGen uint64
+	symbolConfigGen    uint64
+	symbolConfigFlight utils.Flight[map[string]futures_leverage]
 )
 
 func accountKey(baseURL, apiKey, secretKey, passphrase string) string {
@@ -72,13 +73,19 @@ func symbolConfig(ctx context.Context, callAPI func(ctx context.Context, r *util
 	if account != "" {
 		rows, gen, ok := cachedSymbolConfig(account)
 		if !ok {
-			all, err := fetchSymbolConfig(ctx, callAPI, "", opts...)
-			if err == nil {
-				rows = make(map[string]futures_leverage, len(all))
-				for _, row := range all {
-					rows[strings.ToUpper(row.Symbol)] = row
+			if fresh, err := symbolConfigFlight.Do(ctx, account, func(ctx context.Context) (map[string]futures_leverage, error) {
+				all, err := fetchSymbolConfig(ctx, callAPI, "", opts...)
+				if err != nil {
+					return nil, err
 				}
-				storeSymbolConfig(account, rows, gen)
+				byName := make(map[string]futures_leverage, len(all))
+				for _, row := range all {
+					byName[strings.ToUpper(row.Symbol)] = row
+				}
+				storeSymbolConfig(account, byName, gen)
+				return byName, nil
+			}); err == nil {
+				rows = fresh
 			}
 		}
 		if row, found := rows[strings.ToUpper(symbol)]; found {

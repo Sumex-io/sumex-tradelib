@@ -209,27 +209,29 @@ func (s *futures_getOrderList) fetchActiveStopOrders(ctx context.Context, opts .
 
 // Обычные active orders (как у тебя уже было)
 type futures_orderList struct {
-	Symbol       string  `json:"symbol"`
-	ID           string  `json:"id"`
-	ClientOid    string  `json:"clientOid"`
-	OpType       string  `json:"opType"`
-	Type         string  `json:"type"`
-	Side         string  `json:"side"`
-	PositionSide string  `json:"positionSide"`
-	Price        string  `json:"price"`
-	StopPrice    string  `json:"stopPrice"`
-	Size         float64 `json:"size"`
-	FilledSize   float64 `json:"filledSize"`
-	TradeType    string  `json:"tradeType"`
-	MarginMode   string  `json:"marginMode"`
-	Leverage     string  `json:"leverage"`
-	Status       string  `json:"status"`
-	CreatedAt    int64   `json:"createdAt"`
-	UpdatedAt    int64   `json:"updatedAt"`
-	ReduceOnly   bool    `json:"reduceOnly"`
-	CloseOrder   bool    `json:"closeOrder"`
-	TpOrder      bool    `json:"tpOrder" bson:"tpOrder"`
-	SlOrder      bool    `json:"slOrder" bson:"slOrder"`
+	Symbol        string  `json:"symbol"`
+	ID            string  `json:"id"`
+	ClientOid     string  `json:"clientOid"`
+	OpType        string  `json:"opType"`
+	Type          string  `json:"type"`
+	Side          string  `json:"side"`
+	PositionSide  string  `json:"positionSide"`
+	Price         string  `json:"price"`
+	StopPrice     string  `json:"stopPrice"`
+	Stop          string  `json:"stop"`
+	StopPriceType string  `json:"stopPriceType"`
+	Size          float64 `json:"size"`
+	FilledSize    float64 `json:"filledSize"`
+	TradeType     string  `json:"tradeType"`
+	MarginMode    string  `json:"marginMode"`
+	Leverage      string  `json:"leverage"`
+	Status        string  `json:"status"`
+	CreatedAt     int64   `json:"createdAt"`
+	UpdatedAt     int64   `json:"updatedAt"`
+	ReduceOnly    bool    `json:"reduceOnly"`
+	CloseOrder    bool    `json:"closeOrder"`
+	TpOrder       bool    `json:"tpOrder" bson:"tpOrder"`
+	SlOrder       bool    `json:"slOrder" bson:"slOrder"`
 }
 
 // Stop orders (TP/SL) — поля могут немного отличаться, но базовые обычно такие.

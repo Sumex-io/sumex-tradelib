@@ -157,7 +157,7 @@ func (c *futures_converts) convertInstrumentsInfo(in []futures_instrumentsInfo) 
 			Base:           base,
 			Quote:          quote,
 			MinQty:         fmt.Sprintf("%d", item.Order_size_min),
-			PricePrecision: utils.GetPrecisionFromStr(item.Mark_price_round),
+			PricePrecision: utils.GetPrecisionFromStr(item.Order_price_round),
 			SizePrecision:  "0",
 			MaxLeverage:    item.Leverage_max,
 			State:          item.Status,

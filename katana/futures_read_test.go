@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,7 @@ func writeJSON(t *testing.T, w http.ResponseWriter, body string) {
 // newTestFuturesClient is the read path's client: no delegated key, because nothing on this path
 // signs anything. The write tests build their own with testPrivKey.
 func newTestFuturesClient(baseURL string) *FuturesClient {
+	resetIMFOverrideCache()
 	c := NewFuturesClient("k", "s", "")
 	c.BaseURL = baseURL
 	return c
@@ -414,24 +416,51 @@ func TestGetOrderListPropagatesEndpointError(t *testing.T) {
 // defaults to 50 (API_NOTES.md's parameter table) and truncates the open-orders panel with no error
 // and no log. 1000 is the documented maximum for this endpoint, written here as a hand-written
 // literal rather than read back from katanaOrdersPageCap.
-func TestGetOrderListRequestsTheDocumentedMaximumLimit(t *testing.T) {
-	var gotLimit string
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/wallets": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, singleWalletFixture) },
-		"/v1/orders": func(w http.ResponseWriter, r *http.Request) {
-			gotLimit = r.URL.Query().Get("limit")
-			writeJSON(t, w, openOrdersFixture)
-		},
-	})
-	defer server.Close()
-
-	c := newTestFuturesClient(server.URL)
-
-	if _, err := c.NewGetOrderList().Do(context.Background()); err != nil {
-		t.Fatal(err)
+func TestGetOrderListReadsTheFullPageOnlyWhenTheFirstIsFull(t *testing.T) {
+	order := func(i int) map[string]any {
+		return map[string]any{"orderId": fmt.Sprintf("o-%d", i), "market": "BTC-USD", "side": "sell", "type": "limit", "status": "active", "originalQuantity": "0.0005", "executedQuantity": "0", "price": "50000", "reduceOnly": true}
 	}
-	if gotLimit != "1000" {
-		t.Fatalf("limit query param = %q, want \"1000\" (the documented maximum; the endpoint otherwise defaults to 50)", gotLimit)
+	page := func(n int) []map[string]any {
+		rows := make([]map[string]any, n)
+		for i := range rows {
+			rows[i] = order(i)
+		}
+		return rows
+	}
+	cases := []struct {
+		name       string
+		openOrders int
+		wantLimits []string
+	}{
+		{"few orders stay in the 10/s class", 3, []string{"100"}},
+		{"a full first page is re-read with the documented maximum", 100, []string{"100", "1000"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotLimits []string
+			server := muxServer(t, map[string]http.HandlerFunc{
+				"/v1/wallets": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, singleWalletFixture) },
+				"/v1/orders": func(w http.ResponseWriter, r *http.Request) {
+					limit := r.URL.Query().Get("limit")
+					gotLimits = append(gotLimits, limit)
+					n, _ := strconv.Atoi(limit)
+					body, _ := json.Marshal(page(min(n, tc.openOrders)))
+					writeJSON(t, w, string(body))
+				},
+			})
+			defer server.Close()
+
+			rows, err := newTestFuturesClient(server.URL).NewGetOrderList().Do(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != tc.openOrders {
+				t.Fatalf("rows = %d, want %d", len(rows), tc.openOrders)
+			}
+			if fmt.Sprint(gotLimits) != fmt.Sprint(tc.wantLimits) {
+				t.Fatalf("limits = %v, want %v", gotLimits, tc.wantLimits)
+			}
+		})
 	}
 }
 
@@ -848,7 +877,7 @@ func TestResolveMissingOrderFillsFallsBackToPerOrderForUnmatched(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, needFills, map[string]Market{})
+	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, needFills, map[string]Market{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +901,7 @@ func TestResolveMissingOrderFillsErrorsOverCap(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	_, err := resolveMissingOrderFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, needFills, map[string]Market{})
+	_, err := resolveMissingOrderFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, needFills, map[string]Market{})
 	if err == nil {
 		t.Fatal("expected an error when more than maxPerOrderFillsFallback orders are unmatched")
 	}
@@ -890,7 +919,7 @@ func TestResolveMissingOrderFillsPropagatesWindowedFetchError(t *testing.T) {
 	c := newTestFuturesClient(server.URL)
 
 	needFills := []katanaOrder{{OrderId: "ord-1", ExecutedQuantity: "1.00000000"}}
-	if _, err := resolveMissingOrderFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, needFills, map[string]Market{}); err == nil {
+	if _, err := resolveMissingOrderFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, needFills, map[string]Market{}); err == nil {
 		t.Fatal("expected an error when the windowed GET /v1/fills fetch fails")
 	}
 }
@@ -927,7 +956,7 @@ func TestResolveMissingOrderFillsFallsBackWhenWindowedQuantityIsPartial(t *testi
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, needFills, mkts)
+	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, needFills, mkts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -962,7 +991,7 @@ func TestResolveMissingOrderFillsIssuesNoFallbackWhenWindowedQuantityFullyCovers
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, needFills, mkts)
+	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, needFills, mkts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -988,7 +1017,7 @@ func TestResolveMissingOrderFillsLogsWhenPerOrderFallbackFindsNothing(t *testing
 
 	buf := captureLog(t)
 
-	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, needFills, map[string]Market{})
+	got, err := resolveMissingOrderFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, needFills, map[string]Market{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1139,14 +1168,23 @@ func TestOrdersHistoryPropagatesMarketsEndpointError(t *testing.T) {
 	}
 }
 
-func TestOrdersHistoryPagingParamsMapToStartEndLimit(t *testing.T) {
+func TestOrdersHistoryPagesBackFromTheEndWithoutAStart(t *testing.T) {
 	var gotQuery url.Values
+	maxLimit := 0
 	server := muxServer(t, map[string]http.HandlerFunc{
 		"/v1/wallets": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, singleWalletFixture) },
 		"/v1/markets": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, twoMarketsFixture) },
 		"/v1/orders": func(w http.ResponseWriter, r *http.Request) {
-			gotQuery = r.URL.Query()
-			writeJSON(t, w, `[]`)
+			q := r.URL.Query()
+			if gotQuery == nil {
+				gotQuery = q
+			}
+			n, _ := strconv.Atoi(q.Get("limit"))
+			maxLimit = max(maxLimit, n)
+			row := func(id string, at int64) string {
+				return fmt.Sprintf(`{"market":"ETH-USD","orderId":"%s","time":%d,"status":"canceled","type":"limit","side":"buy","originalQuantity":"1","executedQuantity":"0","price":"2000"}`, id, at)
+			}
+			writeJSON(t, w, "["+strings.Join([]string{row("before-start", 1699999999000), row("h-1", 1700000001000), row("h-2", 1700000002000)}, ",")+"]")
 		},
 		"/v1/initialMarginFractionOverride": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, `[]`) },
 	})
@@ -1154,29 +1192,123 @@ func TestOrdersHistoryPagingParamsMapToStartEndLimit(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	if _, err := c.NewOrdersHistory().
+	got, err := c.NewOrdersHistory().
 		Symbol("ETH-USD").
 		StartTime(1700000000000).
 		EndTime(1700100000000).
 		Limit(5000). // above the 1000 cap, must be clamped
-		Do(context.Background()); err != nil {
+		Do(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
 
+	if len(got) != 2 || got[0].OrderID != "h-2" || got[1].OrderID != "h-1" {
+		t.Fatalf("orders = %+v, want h-2 then h-1: the row before the start is dropped", got)
+	}
 	if gotQuery.Get("market") != "ETH-USD" {
 		t.Fatalf("market = %s, want ETH-USD", gotQuery.Get("market"))
 	}
-	if gotQuery.Get("start") != "1700000000000" {
-		t.Fatalf("start = %s, want 1700000000000", gotQuery.Get("start"))
+	if gotQuery.Has("start") {
+		t.Fatalf("start = %s, want none: with a start Katana answers the oldest rows of the window first", gotQuery.Get("start"))
 	}
 	if gotQuery.Get("end") != "1700100000000" {
 		t.Fatalf("end = %s, want 1700100000000", gotQuery.Get("end"))
 	}
-	if gotQuery.Get("limit") != "1000" {
-		t.Fatalf("limit = %s, want 1000 (5000 must be clamped to the documented cap)", gotQuery.Get("limit"))
+	if gotQuery.Get("limit") != "100" {
+		t.Fatalf("limit = %s, want 100 (a page in the 10/s class)", gotQuery.Get("limit"))
+	}
+	if maxLimit > 100 {
+		t.Fatalf("a request asked for %d rows; every page must stay at 100", maxLimit)
 	}
 	if gotQuery.Has("page") || gotQuery.Has("cursor") {
 		t.Fatal("page/cursor have no Katana equivalent and must not be sent")
+	}
+}
+
+// katanaPage cuts ascending rows like Katana: from the start when one is given, else the rows closest to the end.
+func katanaPage[T any](rows []T, limit int, fromStart bool) []T {
+	if limit <= 0 || len(rows) <= limit {
+		return rows
+	}
+	if fromStart {
+		return rows[:limit]
+	}
+	return rows[len(rows)-limit:]
+}
+
+func TestHistoryNewestRowsCostTheSameHoweverDenseTheWindow(t *testing.T) {
+	saved := katanaLimiter
+	katanaLimiter = newRequestLimiter(1e9, 1<<30)
+	t.Cleanup(func() { katanaLimiter = saved })
+	end := int64(1700000000000)
+	start := end - 100*24*3600_000
+	cases := []struct {
+		name          string
+		rows, limit   int
+		windowed      bool
+		wantRows      int
+		maxRequests   int
+		wantTruncated bool
+	}{
+		{"short window, limit 1000", 150, 1000, true, 150, 3, false},
+		{"dense window, limit 1000", 20000, 1000, true, 1000, 12, true},
+		{"denser window costs no more", 60000, 1000, true, 1000, 12, true},
+		{"every row, window fits the budget", 5000, 0, false, 5000, 52, false},
+		{"every row, window past the budget keeps the newest", 20000, 0, false, 9901, katanaHistoryAllMaxRequests, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			all := make([]katanaFill, tc.rows)
+			for i := range all {
+				all[i] = katanaFill{FillId: fmt.Sprint("f", i), Market: "ETH-USD", Price: "1", Quantity: "1", Time: end - int64(tc.rows-1-i)*1000}
+			}
+			requests := 0
+			server := muxServer(t, map[string]http.HandlerFunc{
+				"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
+					requests++
+					q := r.URL.Query()
+					if q.Has("start") {
+						t.Errorf("request %d sent start=%s", requests, q.Get("start"))
+					}
+					to, _ := strconv.ParseInt(q.Get("end"), 10, 64)
+					limit, _ := strconv.Atoi(q.Get("limit"))
+					if limit > katanaBundledMinLimit {
+						t.Errorf("request %d asked for %d rows: a bundled request", requests, limit)
+					}
+					var out []katanaFill
+					for _, f := range all {
+						if f.Time <= to {
+							out = append(out, f)
+						}
+					}
+					raw, _ := json.Marshal(katanaPage(out, limit, false))
+					writeJSON(t, w, string(raw))
+				},
+			})
+			defer server.Close()
+			c := newTestFuturesClient(server.URL)
+
+			ctx, truncated := utils.WithTruncation(context.Background())
+			from, to := start, end
+			got, err := readKatanaHistory(ctx, c.callAPI, "/v1/fills", utils.Params{"wallet": "0xW"}, "", &from, &to, tc.limit, tc.windowed, fillTime, fillKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.wantRows {
+				t.Fatalf("rows = %d, want %d", len(got), tc.wantRows)
+			}
+			for i, f := range got {
+				if want := fmt.Sprint("f", tc.rows-1-i); f.FillId != want {
+					t.Fatalf("row %d = %s, want %s: the newest rows, newest first, with no gap", i, f.FillId, want)
+				}
+			}
+			if requests > tc.maxRequests {
+				t.Fatalf("requests = %d, want at most %d", requests, tc.maxRequests)
+			}
+			if truncated() != tc.wantTruncated {
+				t.Fatalf("truncated = %v, want %v", truncated(), tc.wantTruncated)
+			}
+		})
 	}
 }
 
@@ -1365,7 +1497,7 @@ func TestFetchClosingFillsReturnsNewestTargetNotFirstEncountered(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := fetchClosingFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, 2)
+	got, _, err := fetchClosingFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1389,7 +1521,7 @@ func TestFetchClosingFillsSingleShortPageReturnsAllMatchingClosingFills(t *testi
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := fetchClosingFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, 2)
+	got, _, err := fetchClosingFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1421,7 +1553,7 @@ func TestFetchClosingFillsStopsWhenWindowExhaustedBeforeTarget(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := fetchClosingFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, 10)
+	got, _, err := fetchClosingFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1441,7 +1573,7 @@ func TestFetchClosingFillsStopsOnEmptyPage(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	got, err := fetchClosingFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, 5)
+	got, _, err := fetchClosingFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1458,7 +1590,7 @@ func TestFetchClosingFillsPropagatesEndpointError(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	if _, err := fetchClosingFills(context.Background(), c.callAPI, "0xWALLET", "", nil, nil, 5); err == nil {
+	if _, _, err := fetchClosingFills(context.Background(), c.callAPI, "", "0xWALLET", "", nil, nil, 5); err == nil {
 		t.Fatal("expected fetchClosingFills to propagate a GET /v1/fills failure")
 	}
 }

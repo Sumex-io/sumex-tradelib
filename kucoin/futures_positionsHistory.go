@@ -107,6 +107,7 @@ type futures_PositionsHistory_Response struct {
 	FundingFee   string `json:"fundingFee"`
 	OpenPrice    string `json:"openPrice"`
 	ClosePrice   string `json:"closePrice"`
+	CloseCost    string `json:"closeCost"`
 	MarginMode   string `json:"marginMode"`
 	Side         string `json:"side"`
 	PositionSide string `json:"positionSide"`

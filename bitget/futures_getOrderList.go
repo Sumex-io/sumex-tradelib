@@ -141,10 +141,13 @@ type futures_orderList struct {
 		Leverage      string `json:"leverage"`
 		MarginMode    string `json:"marginMode"`
 		TradeSide     string `json:"tradeSide"`
+		ReduceOnly    string `json:"reduceOnly"`
 		PosMode       string `json:"posMode"`
 		Status        string `json:"status"`
 		Time          string `json:"cTime"`
 		UpdateTime    string `json:"uTime"`
+		PresetTp      string `json:"presetStopSurplusPrice"`
+		PresetSl      string `json:"presetStopLossPrice"`
 	} `json:"entrustedList"`
 }
 

@@ -124,6 +124,7 @@ func (s *futures_setLeverage) Do(ctx context.Context, opts ...utils.RequestOptio
 	if err != nil {
 		return res, err
 	}
+	invalidateIMFOverrides(wallet)
 
 	answ := katanaIMFOverride{}
 	if err := json.Unmarshal(data, &answ); err != nil {

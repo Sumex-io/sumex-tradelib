@@ -181,6 +181,8 @@ type Futures_OrdersList struct {
 	TakeProfitPrice string `json:"takeProfitPrice,omitempty" bson:"takeProfitPrice,omitempty"`
 	StopLossPrice   string `json:"stopLossPrice,omitempty" bson:"stopLossPrice,omitempty"`
 	ParentOrderID   string `json:"parentOrderId,omitempty" bson:"parentOrderId,omitempty"`
+	// TpSlHidden: the order carries an attached TP/SL whose prices the venue does not report.
+	TpSlHidden bool `json:"tpSlHidden,omitempty" bson:"tpSlHidden,omitempty"`
 }
 
 type Futures_FundingHistory struct {

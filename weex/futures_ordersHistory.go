@@ -48,7 +48,7 @@ func (s *futures_ordersHistory) OrderID(orderID string) *futures_ordersHistory {
 	return s
 }
 
-// Do merges the filled orders and the triggered TP/SL of [start, end]; the row order of either list is undocumented, so full windows split.
+// Do merges the filled orders and the triggered TP/SL of [start, end]; both lists come newest first (checked live), so a full page moves the window end back.
 func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.Futures_OrdersHistory, err error) {
 	limit := weexHistoryLimit(s.limit)
 	// a full page is read whatever the limit, so the unfilled orders dropped below do not shorten the answer
@@ -56,7 +56,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	orders, err := readWeexHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_ordersHistory_Response]{
 		Limit:     read,
 		PageLimit: weexHistoryPageLimit,
-		Order:     utils.PageOrderUnknown,
+		Order:     utils.PageNewestFirst,
 		TimeOf:    func(o futures_ordersHistory_Response) int64 { return o.Time },
 		KeyOf:     func(o futures_ordersHistory_Response) string { return strconv.FormatInt(o.OrderId, 10) },
 	}, func(from, to *int64, limit int) ([]futures_ordersHistory_Response, error) {
@@ -70,7 +70,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	algos, err := readWeexHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_algoOrder]{
 		Limit:     read,
 		PageLimit: weexHistoryPageLimit,
-		Order:     utils.PageOrderUnknown,
+		Order:     utils.PageNewestFirst,
 		TimeOf:    func(o futures_algoOrder) int64 { return o.CreateTime },
 		KeyOf:     func(o futures_algoOrder) string { return strconv.FormatInt(o.AlgoId, 10) },
 	}, func(from, to *int64, limit int) ([]futures_algoOrder, error) {

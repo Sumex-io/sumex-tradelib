@@ -1020,7 +1020,7 @@ func (c *futures_converts) convertOrdersHistory(in []katanaOrder) (out []entity.
 // all of them would report another market's number. Plain imfToLeverage, not effectiveIMFForSize —
 // a fill's quantity is what closed, not the position size the tier schedule keys on. overrides may
 // be nil. An unknown market leaves that row's leverage empty rather than failing the response.
-func (c *futures_converts) convertPositionsHistory(in []katanaFill, mkts map[string]Market, overrides map[string]string) (out []entity.Futures_PositionsHistory) {
+func (c *futures_converts) convertPositionsHistory(in []katanaFill, openings map[string]katanaOpening, mkts map[string]Market, overrides map[string]string) (out []entity.Futures_PositionsHistory) {
 	var unknown unknownMarketTally
 	out = make([]entity.Futures_PositionsHistory, 0, len(in))
 	for _, f := range in {
@@ -1033,7 +1033,12 @@ func (c *futures_converts) convertPositionsHistory(in []katanaFill, mkts map[str
 		} else {
 			unknown.add(f.Market)
 		}
-		out = append(out, toPositionHistory(f, leverage))
+		row := toPositionHistory(f, leverage)
+		if o, ok := openings[f.FillId]; ok {
+			row.AvgPrice = o.entry.FloatString(8)
+			row.CreateTime = o.time
+		}
+		out = append(out, row)
 	}
 	unknown.log("fill(s)")
 	return out
