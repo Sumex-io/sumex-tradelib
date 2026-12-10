@@ -53,9 +53,7 @@ func (v *fillsVenue) handlers(t *testing.T) map[string]http.HandlerFunc {
 			}
 			v.mu.Unlock()
 			sort.Slice(out, func(i, j int) bool { return out[i].Time < out[j].Time })
-			if limit > 0 && len(out) > limit {
-				out = out[:limit]
-			}
+			out = katanaPage(out, limit, q.Has("start"))
 			raw, _ := json.Marshal(out)
 			writeJSON(t, w, string(raw))
 		},
@@ -83,14 +81,23 @@ func (v *fillsVenue) handlers(t *testing.T) map[string]http.HandlerFunc {
 					}
 				}
 				sort.Slice(out, func(i, j int) bool { return out[i].Time < out[j].Time })
-				if limit > 0 && len(out) > limit {
-					out = out[:limit]
-				}
+				out = katanaPage(out, limit, q.Has("start"))
 			}
 			raw, _ := json.Marshal(out)
 			writeJSON(t, w, string(raw))
 		},
 	}
+}
+
+// katanaPage cuts ascending rows like Katana: from the start when one is given, else the rows closest to the end.
+func katanaPage[T any](rows []T, limit int, fromStart bool) []T {
+	if limit <= 0 || len(rows) <= limit {
+		return rows
+	}
+	if fromStart {
+		return rows[:limit]
+	}
+	return rows[len(rows)-limit:]
 }
 
 func (v *fillsVenue) snapshot() (total, windowed, perOrder int) {
@@ -253,36 +260,78 @@ func TestStoredFillsPickUpFillsLandingBetweenPolls(t *testing.T) {
 	}
 }
 
-func TestTruncatedFillsReadIsNotStored(t *testing.T) {
+func TestFillsReadCutShortKeepsItsNewestPartForTheNextPoll(t *testing.T) {
 	unthrottled(t)
 	saved := katanaHistoryPageLimit
 	katanaHistoryPageLimit = 3
 	defer func() { katanaHistoryPageLimit = saved }()
 
-	calls := 0
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			raw, _ := json.Marshal(genFillsPage(calls, katanaHistoryPageLimit))
-			writeJSON(t, w, string(raw))
-		},
-	})
+	now := time.Now().UnixMilli()
+	v := &fillsVenue{calls: map[string]int{}}
+	const total = 2000
+	for i := 0; i < total; i++ {
+		v.fills = append(v.fills, katanaFill{FillId: fmt.Sprint("f", i), OrderId: "o", Market: "ETH-USD", Side: "sell", Price: "1", Quantity: "1", Time: now - 60*60_000 - int64(i)*1000})
+	}
+	server := muxServer(t, v.handlers(t))
 	defer server.Close()
 	c := newTestFuturesClient(server.URL)
 	account := walletCacheKey(c.BaseURL, c.apiKey, c.secretKey)
 
-	start, end := int64(1700000000000), int64(1700000000000+60_000)
-	for i := 0; i < 2; i++ {
+	start, end := now-24*60*60_000, now
+	var reads [2][]katanaFill
+	var calls [2]int
+	for i := range reads {
 		ctx, truncated := utils.WithTruncation(context.Background())
-		before := calls
-		if _, err := readFillsStored(ctx, c.callAPI, account, "0xWALLET", "", &start, &end); err != nil {
+		_, before, _ := v.snapshot()
+		got, err := readFillsStored(ctx, c.callAPI, account, "0xWALLET", "", &start, &end)
+		if err != nil {
 			t.Fatal(err)
 		}
+		_, after, _ := v.snapshot()
+		reads[i], calls[i] = got, after-before
 		if !truncated() {
 			t.Fatalf("read %d: want the truncation reported to the caller", i+1)
 		}
-		if calls-before < 2 {
-			t.Fatalf("read %d made %d calls: a truncated read must not be served from the store", i+1, calls-before)
+	}
+
+	if calls[0] != katanaHistoryAllMaxRequests {
+		t.Fatalf("first read made %d calls, want the budget of %d", calls[0], katanaHistoryAllMaxRequests)
+	}
+	if len(reads[0]) == 0 || len(reads[0]) >= total {
+		t.Fatalf("first read returned %d of %d fills, want the newest part", len(reads[0]), total)
+	}
+	for i, f := range reads[0] {
+		if want := fmt.Sprint("f", i); f.FillId != want {
+			t.Fatalf("row %d = %s, want %s: the newest fills, newest first, with no gap", i, f.FillId, want)
+		}
+	}
+	if calls[1] > 2 {
+		t.Fatalf("second read made %d calls, want the stored part reused", calls[1])
+	}
+	if !reflect.DeepEqual(reads[1], reads[0]) {
+		t.Fatalf("second read returned %d fills, first %d: the stored part changed", len(reads[1]), len(reads[0]))
+	}
+
+	oldest := reads[0][len(reads[0])-1].Time
+	for _, tc := range []struct {
+		name          string
+		from          int64
+		wantRows      int
+		wantTruncated bool
+	}{
+		{"a period the stored part covers whole", oldest + 1, len(reads[0]) - 1, false},
+		{"a period reaching the millisecond the read stopped at", oldest, len(reads[0]), true},
+	} {
+		ctx, truncated := utils.WithTruncation(context.Background())
+		_, before, _ := v.snapshot()
+		got, err := readFillsStored(ctx, c.callAPI, account, "0xWALLET", "", &tc.from, &end)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, after, _ := v.snapshot()
+		if len(got) != tc.wantRows || truncated() != tc.wantTruncated || after-before > 2 {
+			t.Fatalf("%s: %d fills, truncated %v, %d calls; want %d fills, truncated %v, the stored part reused",
+				tc.name, len(got), truncated(), after-before, tc.wantRows, tc.wantTruncated)
 		}
 	}
 }

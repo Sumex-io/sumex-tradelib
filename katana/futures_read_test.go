@@ -1192,7 +1192,7 @@ func TestHistoryReadsStayInTheSingleClassWhenThePageIsNotFull(t *testing.T) {
 	}
 }
 
-func TestOrdersHistoryPagingParamsMapToStartEndLimit(t *testing.T) {
+func TestOrdersHistoryPagesBackFromTheEndWithoutAStart(t *testing.T) {
 	var gotQuery url.Values
 	maxLimit := 0
 	server := muxServer(t, map[string]http.HandlerFunc{
@@ -1205,15 +1205,10 @@ func TestOrdersHistoryPagingParamsMapToStartEndLimit(t *testing.T) {
 			}
 			n, _ := strconv.Atoi(q.Get("limit"))
 			maxLimit = max(maxLimit, n)
-			if q.Get("start") != "1700000000000" {
-				writeJSON(t, w, `[]`)
-				return
+			row := func(id string, at int64) string {
+				return fmt.Sprintf(`{"market":"ETH-USD","orderId":"%s","time":%d,"status":"canceled","type":"limit","side":"buy","originalQuantity":"1","executedQuantity":"0","price":"2000"}`, id, at)
 			}
-			rows := make([]string, 100)
-			for i := range rows {
-				rows[i] = fmt.Sprintf(`{"market":"ETH-USD","orderId":"h-%d","time":1700000001000,"status":"canceled","type":"limit","side":"buy","originalQuantity":"1","executedQuantity":"0","price":"2000"}`, i)
-			}
-			writeJSON(t, w, "["+strings.Join(rows, ",")+"]")
+			writeJSON(t, w, "["+strings.Join([]string{row("before-start", 1699999999000), row("h-1", 1700000001000), row("h-2", 1700000002000)}, ",")+"]")
 		},
 		"/v1/initialMarginFractionOverride": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, `[]`) },
 	})
@@ -1221,20 +1216,24 @@ func TestOrdersHistoryPagingParamsMapToStartEndLimit(t *testing.T) {
 
 	c := newTestFuturesClient(server.URL)
 
-	if _, err := c.NewOrdersHistory().
+	got, err := c.NewOrdersHistory().
 		Symbol("ETH-USD").
 		StartTime(1700000000000).
 		EndTime(1700100000000).
 		Limit(5000). // above the 1000 cap, must be clamped
-		Do(context.Background()); err != nil {
+		Do(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
 
+	if len(got) != 2 || got[0].OrderID != "h-2" || got[1].OrderID != "h-1" {
+		t.Fatalf("orders = %+v, want h-2 then h-1: the row before the start is dropped", got)
+	}
 	if gotQuery.Get("market") != "ETH-USD" {
 		t.Fatalf("market = %s, want ETH-USD", gotQuery.Get("market"))
 	}
-	if gotQuery.Get("start") != "1700000000000" {
-		t.Fatalf("start = %s, want 1700000000000", gotQuery.Get("start"))
+	if gotQuery.Has("start") {
+		t.Fatalf("start = %s, want none: with a start Katana answers the oldest rows of the window first", gotQuery.Get("start"))
 	}
 	if gotQuery.Get("end") != "1700100000000" {
 		t.Fatalf("end = %s, want 1700100000000", gotQuery.Get("end"))
@@ -1247,6 +1246,80 @@ func TestOrdersHistoryPagingParamsMapToStartEndLimit(t *testing.T) {
 	}
 	if gotQuery.Has("page") || gotQuery.Has("cursor") {
 		t.Fatal("page/cursor have no Katana equivalent and must not be sent")
+	}
+}
+
+func TestHistoryNewestRowsCostTheSameHoweverDenseTheWindow(t *testing.T) {
+	unthrottled(t)
+	end := int64(1700000000000)
+	start := end - 100*24*3600_000
+	cases := []struct {
+		name          string
+		rows, limit   int
+		windowed      bool
+		wantRows      int
+		maxRequests   int
+		wantTruncated bool
+	}{
+		{"short window, limit 1000", 150, 1000, true, 150, 3, false},
+		{"dense window, limit 1000", 20000, 1000, true, 1000, 12, true},
+		{"denser window costs no more", 60000, 1000, true, 1000, 12, true},
+		{"every row, window fits the budget", 5000, 0, false, 5000, 52, false},
+		{"every row, window past the budget keeps the newest", 20000, 0, false, 9901, katanaHistoryAllMaxRequests, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			all := make([]katanaFill, tc.rows)
+			for i := range all {
+				all[i] = katanaFill{FillId: fmt.Sprint("f", i), Market: "ETH-USD", Price: "1", Quantity: "1", Time: end - int64(tc.rows-1-i)*1000}
+			}
+			requests := 0
+			server := muxServer(t, map[string]http.HandlerFunc{
+				"/v1/fills": func(w http.ResponseWriter, r *http.Request) {
+					requests++
+					q := r.URL.Query()
+					if q.Has("start") {
+						t.Errorf("request %d sent start=%s", requests, q.Get("start"))
+					}
+					to, _ := strconv.ParseInt(q.Get("end"), 10, 64)
+					limit, _ := strconv.Atoi(q.Get("limit"))
+					if limit > katanaBundledMinLimit {
+						t.Errorf("request %d asked for %d rows: a bundled request", requests, limit)
+					}
+					var out []katanaFill
+					for _, f := range all {
+						if f.Time <= to {
+							out = append(out, f)
+						}
+					}
+					raw, _ := json.Marshal(katanaPage(out, limit, false))
+					writeJSON(t, w, string(raw))
+				},
+			})
+			defer server.Close()
+			c := newTestFuturesClient(server.URL)
+
+			ctx, truncated := utils.WithTruncation(context.Background())
+			from, to := start, end
+			got, err := readKatanaHistory(ctx, c.callAPI, "/v1/fills", utils.Params{"wallet": "0xW"}, "", &from, &to, tc.limit, tc.windowed, fillTime, fillKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.wantRows {
+				t.Fatalf("rows = %d, want %d", len(got), tc.wantRows)
+			}
+			for i, f := range got {
+				if want := fmt.Sprint("f", tc.rows-1-i); f.FillId != want {
+					t.Fatalf("row %d = %s, want %s: the newest rows, newest first, with no gap", i, f.FillId, want)
+				}
+			}
+			if requests > tc.maxRequests {
+				t.Fatalf("requests = %d, want at most %d", requests, tc.maxRequests)
+			}
+			if truncated() != tc.wantTruncated {
+				t.Fatalf("truncated = %v, want %v", truncated(), tc.wantTruncated)
+			}
+		})
 	}
 }
 

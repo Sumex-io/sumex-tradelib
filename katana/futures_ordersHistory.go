@@ -323,16 +323,26 @@ const (
 	katanaHistoryDefaultLimit = 1000
 	katanaHistoryWindowMs     = int64(30 * 24 * time.Hour / time.Millisecond)
 	katanaHistoryMaxWindows   = 4
+	// a read of every row stops after this many pages and keeps the newest rows
+	katanaHistoryAllMaxRequests = 100
 )
+
+// katanaHistoryMaxRequests leaves room for the rows a page repeats at its edge, and no more.
+func katanaHistoryMaxRequests(limit int) int {
+	if limit <= 0 {
+		return katanaHistoryAllMaxRequests
+	}
+	return 2*((limit+katanaHistoryPageLimit)/katanaHistoryPageLimit) + 4
+}
 
 func fillTime(f katanaFill) int64 { return f.Time }
 
 func fillKey(f katanaFill) string { return f.FillId }
 
-// readKatanaHistory reads every row of [start, end] up to limit (0: all), newest first. With start and
-// end Katana answers oldest first, so a full page moves the window start up. A windowed read
-// covers at most the newest 4 windows of 30 days. Without a start
-// it reads the one page Katana answers, as before.
+// readKatanaHistory reads the rows of [start, end] up to limit (0: all), newest first. A page asks only for
+// an end: Katana then answers the rows closest to it, so the newest rows cost the same however many the
+// window holds. A windowed read covers at most the newest 120 days. Without a start it reads the one page
+// Katana answers, as before.
 func readKatanaHistory[T any](
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
@@ -400,22 +410,31 @@ func readKatanaHistory[T any](
 		return readNewestBefore(fetchPage, *start, stop, limit, timeOf, ctx)
 	}
 	read := utils.HistoryRead[T]{
-		Start:     *start,
-		End:       stop,
-		Limit:     limit,
-		PageLimit: katanaHistoryPageLimit,
-		// as many rows as the 1000-row pages covered before
-		MaxRequests: 10*((max(limit, katanaMaxPageLimit)+katanaHistoryPageLimit-1)/katanaHistoryPageLimit) + 4*katanaHistoryMaxWindows,
-		// documented ascending with start and end, and checked live
-		Order:  utils.PageOldestFirst,
-		TimeOf: timeOf,
-		KeyOf:  keyOf,
+		Start:       *start,
+		End:         stop,
+		Limit:       limit,
+		PageLimit:   katanaHistoryPageLimit,
+		MaxRequests: katanaHistoryMaxRequests(limit),
+		Order:       utils.PageNewestFirst,
+		TimeOf:      timeOf,
+		KeyOf:       keyOf,
 		Fetch: func(from, to int64, n int) ([]T, error) {
-			return fetchPage(&from, &to, n)
+			rows, err := fetchPage(nil, &to, n)
+			if err != nil {
+				return nil, err
+			}
+			// Katana answers a page oldest first; rows before the window end the read
+			page := make([]T, 0, len(rows))
+			for i := len(rows) - 1; i >= 0; i-- {
+				if timeOf(rows[i]) >= from {
+					page = append(page, rows[i])
+				}
+			}
+			return page, nil
 		},
 	}
 	if windowed {
-		read.Window, read.MaxWindows = katanaHistoryWindowMs, katanaHistoryMaxWindows
+		read.Window, read.MaxWindows = katanaHistoryWindowMs*katanaHistoryMaxWindows, 1
 	}
 	return utils.ReadHistory(ctx, read)
 }

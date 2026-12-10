@@ -87,9 +87,11 @@ func settledFillsKey(account string, r *utils.Request) (string, bool) {
 const fillsStoreTTL = 2 * time.Minute
 
 type fillsWindow struct {
-	from, to  int64
-	settled   int64
-	fills     []katanaFill
+	from, to int64
+	settled  int64
+	fills    []katanaFill
+	// covered: every fill from here on is held; above from when the read was cut short
+	covered   int64
 	createdAt time.Time
 }
 
@@ -143,7 +145,8 @@ func releaseFillsSlot(s *fillsSlot) {
 }
 
 // readFillsStored reads every fill of [start, end] like readKatanaHistory, but keeps the settled part per account
-// and wallet, so a repeated poll reads only what is newer than it. A truncated read is returned, never stored.
+// and wallet, so a repeated poll reads only what is newer than it. A read cut short keeps its newest part the
+// same way and stays reported as truncated.
 func readFillsStored(
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
@@ -197,7 +200,11 @@ func readFillsStored(
 				to:        max(w.to, to),
 				settled:   max(w.settled, min(to, readAt-fillsSettleMs)),
 				fills:     merged,
+				covered:   w.covered,
 				createdAt: w.createdAt,
+			}
+			if from < w.covered {
+				utils.MarkTruncated(ctx)
 			}
 			return fillsBetween(merged, from, to), nil
 		}
@@ -209,15 +216,21 @@ func readFillsStored(
 	if err != nil {
 		return nil, err
 	}
+	covered := from
 	if truncated() {
 		utils.MarkTruncated(ctx)
-		return fills, nil
+		// the oldest millisecond read may have more fills on the page the read stopped at
+		covered = to + 1
+		if len(fills) > 0 {
+			covered = fills[len(fills)-1].Time + 1
+		}
 	}
 	slot.window = &fillsWindow{
 		from:      from,
 		to:        to,
 		settled:   min(to, readAt-fillsSettleMs),
 		fills:     fills,
+		covered:   covered,
 		createdAt: time.Now(),
 	}
 	return fillsBetween(fills, from, to), nil
