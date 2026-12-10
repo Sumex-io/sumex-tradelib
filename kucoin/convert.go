@@ -537,27 +537,41 @@ func kucoinStopFlags(side string, stop string) (isTP bool, isSL bool) {
 	return false, false
 }
 
+// KuCoin history carries no size; the close value over the close price gives it in the base asset, not contracts.
+func closedBaseSize(closeCost, closePrice string) string {
+	price := utils.StringToFloat(closePrice)
+	if price <= 0 {
+		return ""
+	}
+	size := math.Round(math.Abs(utils.StringToFloat(closeCost))/price*1e8) / 1e8
+	if size == 0 {
+		return ""
+	}
+	return utils.FloatToStringAll(size)
+}
+
 func (c *futures_converts) convertPositionsHistory(in []futures_PositionsHistory_Response) (out []entity.Futures_PositionsHistory) {
 	if len(in) == 0 {
 		return out
 	}
 
 	for _, item := range in {
+		closedSize := closedBaseSize(item.CloseCost, item.ClosePrice)
 		out = append(out, entity.Futures_PositionsHistory{
-			Symbol:       item.Symbol,
-			PositionID:   item.CloseId,
-			PositionSide: strings.ToUpper(item.Side),
-			// PositionAmt:         item.OpenMaxPos,
-			// ExecutedPositionAmt: item.CloseTotalPos,
-			AvgPrice:         item.OpenPrice,
-			ExecutedAvgPrice: item.ClosePrice,
-			RealisedProfit:   item.Pnl,
-			Fee:              item.TradeFee,
-			Funding:          item.FundingFee,
-			Leverage:         item.Leverage,
-			MarginMode:       strings.ToUpper(item.MarginMode),
-			CreateTime:       item.OpenTime,
-			UpdateTime:       item.CloseTime,
+			Symbol:              item.Symbol,
+			PositionID:          item.CloseId,
+			PositionSide:        strings.ToUpper(item.Side),
+			PositionAmt:         closedSize,
+			ExecutedPositionAmt: closedSize,
+			AvgPrice:            item.OpenPrice,
+			ExecutedAvgPrice:    item.ClosePrice,
+			RealisedProfit:      item.Pnl,
+			Fee:                 item.TradeFee,
+			Funding:             item.FundingFee,
+			Leverage:            item.Leverage,
+			MarginMode:          strings.ToUpper(item.MarginMode),
+			CreateTime:          item.OpenTime,
+			UpdateTime:          item.CloseTime,
 		})
 	}
 	return out

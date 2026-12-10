@@ -21,6 +21,7 @@ type futures_ordersHistory struct {
 	convert       futures_converts
 	resolveWallet func(ctx context.Context, opts ...utils.RequestOption) (string, error)
 	markets       func(ctx context.Context, opts ...utils.RequestOption) (map[string]Market, error)
+	account       string
 
 	symbol    *string
 	startTime *int64
@@ -82,7 +83,7 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	}
 	var fillsByOrder map[string][]katanaFill
 	if len(needFills) > 0 {
-		fillsByOrder, err = resolveMissingOrderFills(ctx, s.callAPI, wallet, marketFilter, s.startTime, s.endTime, needFills, mkts, opts...)
+		fillsByOrder, err = resolveMissingOrderFills(ctx, s.callAPI, s.account, wallet, marketFilter, s.startTime, s.endTime, needFills, mkts, opts...)
 		if err != nil {
 			return res, err
 		}
@@ -143,7 +144,7 @@ const maxPerOrderFillsFallback = 20
 func resolveMissingOrderFills(
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
-	wallet, market string,
+	account, wallet, market string,
 	start, end *int64,
 	needFills []katanaOrder,
 	mkts map[string]Market,
@@ -160,21 +161,30 @@ func resolveMissingOrderFills(
 	}
 	// Orders the bounded window misses are reconciled per order below, so its bound does not truncate the history.
 	windowCtx, _ := utils.WithTruncation(ctx)
-	windowFills, err := readKatanaHistory(windowCtx, callAPI, "/v1/fills", utils.Params{"wallet": wallet}, market, start, end, 0, false, fillTime, fillKey, opts...)
+	windowFills, err := readFillsStored(windowCtx, callAPI, account, wallet, market, start, end, opts...)
 	if err != nil {
 		return nil, err
 	}
 	fillsByOrder := groupFillsByOrderID(windowFills)
 
+	stepSizeOf := func(o katanaOrder) string {
+		if m, ok := mkts[o.Market]; ok {
+			return m.StepSize
+		}
+		return ""
+	}
 	var unmatched []katanaOrder
 	for _, o := range needFills {
-		stepSize := ""
-		if m, ok := mkts[o.Market]; ok {
-			stepSize = m.StepSize
+		if quantityReconciles(fillsByOrder[o.OrderId], o.ExecutedQuantity, stepSizeOf(o)) {
+			continue
 		}
-		if !quantityReconciles(fillsByOrder[o.OrderId], o.ExecutedQuantity, stepSize) {
-			unmatched = append(unmatched, o)
+		if account != "" {
+			if cached, ok := cachedOrderFills(orderFillsKey(account, wallet, o.OrderId)); ok && quantityReconciles(cached, o.ExecutedQuantity, stepSizeOf(o)) {
+				fillsByOrder[o.OrderId] = cached
+				continue
+			}
 		}
+		unmatched = append(unmatched, o)
 	}
 	if len(unmatched) == 0 {
 		return fillsByOrder, nil
@@ -184,12 +194,17 @@ func resolveMissingOrderFills(
 	}
 
 	for _, o := range unmatched {
-		fills, ferr := fetchFillsForOrder(ctx, callAPI, wallet, o.OrderId, opts...)
+		fills, ferr := orderFillsFlight.Do(ctx, wallet+"\x00"+o.OrderId, func(ctx context.Context) ([]katanaFill, error) {
+			return fetchFillsForOrder(ctx, callAPI, wallet, o.OrderId, opts...)
+		})
 		if ferr != nil {
 			return nil, ferr
 		}
 		if len(fills) > 0 {
 			fillsByOrder[o.OrderId] = fills
+			if account != "" && quantityReconciles(fills, o.ExecutedQuantity, stepSizeOf(o)) {
+				storeOrderFills(orderFillsKey(account, wallet, o.OrderId), fills)
+			}
 			continue
 		}
 		// Executed per the exchange, yet its own authoritative per-order fetch found no fills — a
@@ -301,7 +316,8 @@ func aggregateFills(fills []katanaFill) (realisedProfit, fee, feeAsset string) {
 // GET /v1/fills ("Max results, 1-1,000").
 const katanaMaxPageLimit = 1000
 
-var katanaHistoryPageLimit = katanaMaxPageLimit
+// Windowed reads page by 100 so every request stays in Katana's 10/s class.
+var katanaHistoryPageLimit = katanaBundledMinLimit
 
 const (
 	katanaHistoryDefaultLimit = 1000
@@ -313,8 +329,8 @@ func fillTime(f katanaFill) int64 { return f.Time }
 
 func fillKey(f katanaFill) string { return f.FillId }
 
-// readKatanaHistory reads every row of [start, end] up to limit (0: all), newest first. Katana's wire
-// order is undocumented, so a full page splits its window rather than move a cursor. A windowed read
+// readKatanaHistory reads every row of [start, end] up to limit (0: all), newest first. With start and
+// end Katana answers oldest first, so a full page moves the window start up. A windowed read
 // covers at most the newest 4 windows of 30 days. Without a start
 // it reads the one page Katana answers, as before.
 func readKatanaHistory[T any](
@@ -330,7 +346,7 @@ func readKatanaHistory[T any](
 	keyOf func(T) string,
 	opts ...utils.RequestOption,
 ) ([]T, error) {
-	fetch := func(from, to *int64, n int) ([]T, error) {
+	fetchPage := func(from, to *int64, n int) ([]T, error) {
 		nonce, _, err := newNonce()
 		if err != nil {
 			return nil, err
@@ -352,9 +368,20 @@ func readKatanaHistory[T any](
 		}
 		return rows, nil
 	}
+	// A page of 100 is in Katana's 10/s class; only a full one is re-read as a 1/s bundled request.
+	fetch := func(from, to *int64, n int) ([]T, error) {
+		if n <= katanaBundledMinLimit {
+			return fetchPage(from, to, n)
+		}
+		rows, err := fetchPage(from, to, katanaBundledMinLimit)
+		if err != nil || len(rows) < katanaBundledMinLimit {
+			return rows, err
+		}
+		return fetchPage(from, to, n)
+	}
 
 	if start == nil {
-		rows, err := fetch(nil, end, katanaHistoryPageLimit)
+		rows, err := fetch(nil, end, katanaMaxPageLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -369,22 +396,62 @@ func readKatanaHistory[T any](
 	if end != nil {
 		stop = *end
 	}
+	if limit > 0 && limit <= katanaBundledMinLimit {
+		return readNewestBefore(fetchPage, *start, stop, limit, timeOf, ctx)
+	}
 	read := utils.HistoryRead[T]{
 		Start:     *start,
 		End:       stop,
 		Limit:     limit,
 		PageLimit: katanaHistoryPageLimit,
-		Order:     utils.PageOrderUnknown,
-		TimeOf:    timeOf,
-		KeyOf:     keyOf,
+		// as many rows as the 1000-row pages covered before
+		MaxRequests: 10*((max(limit, katanaMaxPageLimit)+katanaHistoryPageLimit-1)/katanaHistoryPageLimit) + 4*katanaHistoryMaxWindows,
+		// documented ascending with start and end, and checked live
+		Order:  utils.PageOldestFirst,
+		TimeOf: timeOf,
+		KeyOf:  keyOf,
 		Fetch: func(from, to int64, n int) ([]T, error) {
-			return fetch(&from, &to, n)
+			return fetchPage(&from, &to, n)
 		},
 	}
 	if windowed {
 		read.Window, read.MaxWindows = katanaHistoryWindowMs, katanaHistoryMaxWindows
 	}
 	return utils.ReadHistory(ctx, read)
+}
+
+// readNewestBefore asks for the newest rows up to end with no start: Katana then answers newest-first
+// within limit, so a short page needs one request in the 10/s class instead of the whole window.
+func readNewestBefore[T any](
+	fetchPage func(from, to *int64, n int) ([]T, error),
+	start, end int64,
+	limit int,
+	timeOf func(T) int64,
+	ctx context.Context,
+) ([]T, error) {
+	n := min(limit+1, katanaBundledMinLimit)
+	rows, err := fetchPage(nil, &end, n)
+	if err != nil {
+		return nil, err
+	}
+	full := len(rows) >= n
+	kept := rows[:0]
+	reachedStart := false
+	for _, row := range rows {
+		if t := timeOf(row); t < start {
+			reachedStart = true
+		} else if t <= end {
+			kept = append(kept, row)
+		}
+	}
+	sortDescendingByTime(kept, timeOf)
+	if len(kept) > limit || (full && !reachedStart && len(kept) >= limit) {
+		utils.MarkTruncated(ctx)
+	}
+	if len(kept) > limit {
+		kept = kept[:limit]
+	}
+	return kept, nil
 }
 
 // clampLimit renders a caller-supplied Limit as a `limit` query value clamped to Katana's

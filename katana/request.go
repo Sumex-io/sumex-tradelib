@@ -78,6 +78,9 @@ func (c *SpotClient) callAPI(ctx context.Context, r *utils.Request, opts ...util
 	req = req.WithContext(ctx)
 	req.Header = r.Header
 
+	if err := katanaLimiter.wait(ctx, limiterKey(c.BaseURL, c.apiKey)); err != nil {
+		return []byte{}, &http.Header{}, err
+	}
 	res, err := r.DoFunc(req)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
@@ -148,8 +151,9 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 		return []byte{}, &http.Header{}, err
 	}
 	// Katana rejects a reused nonce, so a retried read gets a fresh one and a new signature.
+	renew := build
 	if r.Query.Get("nonce") != "" {
-		r.Renew = func() (*http.Request, error) {
+		renew = func() (*http.Request, error) {
 			nonce, _, err := newNonce()
 			if err != nil {
 				return nil, err
@@ -158,7 +162,18 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 			return build()
 		}
 	}
+	limitKey := limiterKey(c.BaseURL, c.limiterAPIKey(r))
+	bundled := isBundledRequest(r.Query.Get("limit")) || isWalletWideIMFRead(r) || isWholeCatalogRead(r)
+	r.Renew = func() (*http.Request, error) {
+		if err := waitKatanaRequest(ctx, limitKey, bundled); err != nil {
+			return nil, err
+		}
+		return renew()
+	}
 
+	if err := waitKatanaRequest(ctx, limitKey, bundled); err != nil {
+		return []byte{}, &http.Header{}, err
+	}
 	res, err := r.DoFunc(req)
 	if err != nil {
 		return []byte{}, &http.Header{}, err
@@ -182,6 +197,14 @@ func (c *FuturesClient) callAPI(ctx context.Context, r *utils.Request, opts ...u
 	}
 
 	return data, &res.Header, nil
+}
+
+// limiterAPIKey is the key Katana counts the request against: the caller's on a signed read, the platform's or the caller IP's on a public one.
+func (c *FuturesClient) limiterAPIKey(r *utils.Request) string {
+	if r.SecType == utils.SecTypeNone {
+		return c.PublicAPIKey
+	}
+	return c.apiKey
 }
 
 // =============END================

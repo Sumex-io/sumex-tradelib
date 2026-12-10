@@ -326,8 +326,9 @@ type priceOrdersEntry struct {
 }
 
 var (
-	priceOrdersMu    sync.Mutex
-	priceOrdersCache = map[string]priceOrdersEntry{}
+	priceOrdersMu     sync.Mutex
+	priceOrdersCache  = map[string]priceOrdersEntry{}
+	priceOrdersFlight utils.Flight[[]gateio_priceOrderHistory_Response]
 )
 
 func (s *futures_ordersHistory) finishedPriceOrdersPage(ctx context.Context, offset int, opts ...utils.RequestOption) ([]gateio_priceOrderHistory_Response, error) {
@@ -350,11 +351,22 @@ func (s *futures_ordersHistory) finishedPriceOrdersPage(ctx context.Context, off
 		}
 	}
 
+	if key == "" {
+		var rows []gateio_priceOrderHistory_Response
+		err := s.get(ctx, "/api/v4/futures/{settle}/price_orders", params, &rows, opts...)
+		return rows, err
+	}
+	return priceOrdersFlight.Do(ctx, fmt.Sprint(key, "\x00", page), func(ctx context.Context) ([]gateio_priceOrderHistory_Response, error) {
+		return s.readPriceOrdersPage(ctx, params, key, page, opts...)
+	})
+}
+
+func (s *futures_ordersHistory) readPriceOrdersPage(ctx context.Context, params utils.Params, key string, page int, opts ...utils.RequestOption) ([]gateio_priceOrderHistory_Response, error) {
 	var rows []gateio_priceOrderHistory_Response
 	if err := s.get(ctx, "/api/v4/futures/{settle}/price_orders", params, &rows, opts...); err != nil {
 		return nil, err
 	}
-	if key != "" {
+	{
 		priceOrdersMu.Lock()
 		if entry, ok := priceOrdersCache[key]; ok && page == len(entry.pages) {
 			entry.pages = append(entry.pages, rows)

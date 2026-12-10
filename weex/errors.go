@@ -8,7 +8,7 @@ import (
 )
 
 var readableErrors = map[string]string{
-	"Business precondition not satisfied.": "WEEX rejected the order: no matching open position, or the TP/SL price is on the wrong side of the market",
+	"Business precondition not satisfied.": "WEEX rejected the order: no matching open position, the size is held by other close orders, or the TP/SL price is on the wrong side of the market",
 	"Parameter validation failed.":         "WEEX rejected the order parameters: check the size step, price tick and TP/SL prices",
 }
 

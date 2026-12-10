@@ -189,7 +189,7 @@ func (c *futures_converts) convertInstrumentsInfo(in []futures_instrumentsInfo) 
 			Quote:          item.QuoteCoin,
 			MinQty:         item.LotSizeFilter.MinOrderQty,
 			MinNotional:    item.LotSizeFilter.MinNotionalValue,
-			PricePrecision: item.PriceScale,
+			PricePrecision: futuresPricePrecision(item.PriceFilter.TickSize, item.PriceScale),
 			SizePrecision:  utils.GetPrecisionFromStr(item.LotSizeFilter.MinOrderQty),
 			MaxLeverage:    item.LeverageFilter.MaxLeverage,
 			State:          item.Status,
@@ -532,4 +532,12 @@ func (c *futures_converts) convertExecutionsHistory(in futures_executionsHistory
 		})
 	}
 	return out
+}
+
+// priceScale counts display decimals; the order step is tickSize (BTCUSDT: 2 vs 0.10).
+func futuresPricePrecision(tickSize, priceScale string) string {
+	if tick := utils.StringToFloat(tickSize); tick > 0 {
+		return utils.GetPrecisionFromStr(utils.FloatToStringAll(tick))
+	}
+	return priceScale
 }

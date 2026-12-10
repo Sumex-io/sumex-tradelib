@@ -66,7 +66,7 @@ func (s *futures_fundingHistory) Do(ctx context.Context, opts ...utils.RequestOp
 	}
 	end := time.Now().UnixMilli()
 	if s.endTime != nil {
-		end = *s.endTime
+		end = incomeEndTime(*s.endTime)
 	}
 	var items []futures_fundingIncome
 	pages := 0

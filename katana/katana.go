@@ -227,9 +227,10 @@ func (c *FuturesClient) NewGetOrderList() *futures_getOrderList {
 
 func (c *FuturesClient) NewOrdersHistory() *futures_ordersHistory {
 	return &futures_ordersHistory{
-		callAPI:       c.callAPI,
+		callAPI:       c.callAPIFillsCached,
 		resolveWallet: c.resolveWallet,
 		markets:       c.markets,
+		account:       walletCacheKey(c.BaseURL, c.apiKey, c.secretKey),
 	}
 }
 
@@ -238,6 +239,7 @@ func (c *FuturesClient) NewPositionsHistory() *futures_positionsHistory {
 		callAPI:       c.callAPIFillsCached,
 		resolveWallet: c.resolveWallet,
 		markets:       c.markets,
+		account:       walletCacheKey(c.BaseURL, c.apiKey, c.secretKey),
 	}
 }
 
@@ -320,11 +322,13 @@ func (c *FuturesClient) NewSetLeverage() *futures_setLeverage {
 // since gone non-active takes effectiveMarket's unknown path — the row is still returned, just
 // with an empty leverage.
 func (c *FuturesClient) markets(ctx context.Context, opts ...utils.RequestOption) (map[string]Market, error) {
-	marketsCacheMu.Lock()
-	cached, ok := marketsCaches[c.BaseURL]
-	marketsCacheMu.Unlock()
-	if ok && time.Since(cached.cachedAt) < cacheTTL {
-		return cached.markets, nil
+	if m, ok := cachedMarkets(c.BaseURL); ok {
+		return m, nil
+	}
+	marketsFetchMu.Lock()
+	defer marketsFetchMu.Unlock()
+	if m, ok := cachedMarkets(c.BaseURL); ok {
+		return m, nil
 	}
 
 	data, _, err := c.callAPI(ctx, marketsRequest(), opts...)
@@ -381,6 +385,45 @@ var (
 	walletCaches  = map[string]walletCacheEntry{}
 )
 
+// Concurrent cold callers wait for one catalog read: it is a bundled request, 1/s for the whole IP.
+var marketsFetchMu sync.Mutex
+
+func cachedMarkets(baseURL string) (map[string]Market, bool) {
+	marketsCacheMu.Lock()
+	defer marketsCacheMu.Unlock()
+	cached, ok := marketsCaches[baseURL]
+	if !ok || time.Since(cached.cachedAt) >= cacheTTL {
+		return nil, false
+	}
+	return cached.markets, true
+}
+
+var walletFetchLocks = struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}{locks: map[string]*sync.Mutex{}}
+
+func walletFetchLock(key string) *sync.Mutex {
+	walletFetchLocks.mu.Lock()
+	defer walletFetchLocks.mu.Unlock()
+	l, ok := walletFetchLocks.locks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		walletFetchLocks.locks[key] = l
+	}
+	return l
+}
+
+func cachedWallet(key string) (string, bool) {
+	walletCacheMu.Lock()
+	defer walletCacheMu.Unlock()
+	cached, ok := walletCaches[key]
+	if !ok || time.Since(cached.cachedAt) >= walletCacheTTL {
+		return "", false
+	}
+	return cached.wallet, true
+}
+
 func walletCacheKey(baseURL, apiKey, secretKey string) string {
 	sum := sha256.Sum256([]byte(baseURL + "\x00" + apiKey + "\x00" + secretKey))
 	return hex.EncodeToString(sum[:])
@@ -394,11 +437,16 @@ func resolveWalletCached(
 	opts ...utils.RequestOption,
 ) (string, error) {
 	if !fresh {
-		walletCacheMu.Lock()
-		cached, ok := walletCaches[key]
-		walletCacheMu.Unlock()
-		if ok && time.Since(cached.cachedAt) < walletCacheTTL {
-			return cached.wallet, nil
+		if w, ok := cachedWallet(key); ok {
+			return w, nil
+		}
+	}
+	lock := walletFetchLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if !fresh {
+		if w, ok := cachedWallet(key); ok {
+			return w, nil
 		}
 	}
 

@@ -62,9 +62,10 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	orders, err := readKucoinHistory(ctx, s.startTime, s.endTime, utils.HistoryRead[futures_ordersHistory_Response]{
 		Limit:     max(limit, futuresOrdersPageSize),
 		PageLimit: futuresOrdersPageSize,
-		Order:     utils.PageOrderUnknown,
-		TimeOf:    func(o futures_ordersHistory_Response) int64 { return o.CreatedAt },
-		KeyOf:     func(o futures_ordersHistory_Response) string { return o.ID },
+		// newest first by createdAt, checked live on full 500-row pages
+		Order:  utils.PageNewestFirst,
+		TimeOf: func(o futures_ordersHistory_Response) int64 { return o.CreatedAt },
+		KeyOf:  func(o futures_ordersHistory_Response) string { return o.ID },
 	}, func(from, to *int64, limit int) ([]futures_ordersHistory_Response, error) {
 		return s.fetchDoneOrders(ctx, from, to, limit, opts...)
 	})

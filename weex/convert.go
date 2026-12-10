@@ -232,20 +232,19 @@ func weexPositionMargin(item futures_Position) string {
 }
 
 func calcWeexPositionEntryPrice(item futures_Position) string {
-	size := utils.StringToFloat(item.Size)
-	openValue := utils.StringToFloat(item.OpenValue)
-	if size != 0 && openValue != 0 {
-		return utils.FloatToStringAll(openValue / size)
+	if price := weexRatioString(item.OpenValue, item.Size); price != "" {
+		return price
 	}
-
 	// cum* include already-closed parts of the position, so they are only a fallback.
-	cumOpenSize := utils.StringToFloat(item.CumOpenSize)
-	cumOpenValue := utils.StringToFloat(item.CumOpenValue)
-	if cumOpenSize != 0 && cumOpenValue != 0 {
-		return utils.FloatToStringAll(cumOpenValue / cumOpenSize)
-	}
+	return weexRatioString(item.CumOpenValue, item.CumOpenSize)
+}
 
-	return ""
+func weexRatioString(numerator, denominator string) string {
+	num, den := weexDecimal(numerator), weexDecimal(denominator)
+	if num.Sign() == 0 || den.Sign() == 0 {
+		return ""
+	}
+	return weexDecimalString(new(big.Rat).Quo(num, den))
 }
 
 func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []entity.Futures_OrdersList) {

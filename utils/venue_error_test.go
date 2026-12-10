@@ -114,7 +114,7 @@ func TestVenueErrorRepliesMatchTheNodeAdapters(t *testing.T) {
 		row{"weex", `{"code":"10004","msg":"x"}`, 400, "Invalid API key"},
 		row{"weex", `{"retCode":10005,"retMsg":"x"}`, 400, "Invalid API passphrase"},
 		row{"weex", `{"code":3,"msg":"Order does not exist"}`, 404, "Order does not exist"},
-		row{"weex", `{"code":40000,"msg":"Business precondition not satisfied."}`, 400, "WEEX rejected the order: no matching open position, or the TP/SL price is on the wrong side of the market (Business precondition not satisfied.)"},
+		row{"weex", `{"code":40000,"msg":"Business precondition not satisfied."}`, 400, "WEEX rejected the order: no matching open position, the size is held by other close orders, or the TP/SL price is on the wrong side of the market (Business precondition not satisfied.)"},
 		row{"weex", `{"code":40000,"msg":"Parameter validation failed."}`, 400, "WEEX rejected the order parameters: check the size step, price tick and TP/SL prices (Parameter validation failed.)"},
 		row{"weex", `{"retCode":null,"code":40001,"message":" Other "}`, 400, "Other"},
 		row{"weex", `{"code":40001,"error":"feature not supported"}`, 400, "feature not supported"},
@@ -122,7 +122,7 @@ func TestVenueErrorRepliesMatchTheNodeAdapters(t *testing.T) {
 		row{"weex", `{"msg":"feature not supported"}`, 404, "feature not supported"},
 		row{"weex", `{"code":40000}`, 500, internal},
 		row{"weex", "weex futures amendOrder not supported", 404, "weex futures amendOrder not supported"},
-		row{"weex", "Business precondition not satisfied.", 400, "WEEX rejected the order: no matching open position, or the TP/SL price is on the wrong side of the market (Business precondition not satisfied.)"},
+		row{"weex", "Business precondition not satisfied.", 400, "WEEX rejected the order: no matching open position, the size is held by other close orders, or the TP/SL price is on the wrong side of the market (Business precondition not satisfied.)"},
 		row{"weex", "null", 400, "null"},
 
 		row{"kucoin", `{"code":"100001","msg":"size invalid"}`, 400, "Invalid parameters: size invalid"},

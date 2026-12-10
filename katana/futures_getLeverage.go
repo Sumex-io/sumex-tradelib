@@ -92,7 +92,7 @@ type katanaIMFOverride struct {
 
 // resolveIMFOverrides returns symbol -> override for the markets that actually have one set. A
 // market absent from the map has no override, and callers fall back to its own default IMF.
-func resolveIMFOverrides(
+func fetchIMFOverrides(
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
 	wallet, market string,

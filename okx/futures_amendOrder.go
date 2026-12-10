@@ -206,14 +206,16 @@ func (s *futures_amendOrder) pendingOrder(ctx context.Context, instID, ordID str
 
 // attachedAmend builds the attachAlgoOrds entry: a trigger of 0 deletes a leg, a new leg needs its trigger price type.
 func attachedAmend(ordID string, algos []futures_orderList_attachAlgoOrds, newTp, newSl *string) (map[string]string, error) {
-	if len(algos) == 0 {
-		return nil, fmt.Errorf("okx amendOrder(attached TP/SL): order %s has no attached TP/SL", ordID)
-	}
 	if len(algos) > 1 {
 		return nil, fmt.Errorf("okx amendOrder(attached TP/SL): order %s has %d attached TP/SL orders, only one is supported", ordID, len(algos))
 	}
-	a := algos[0]
-	out := map[string]string{"attachAlgoId": a.AttachAlgoId}
+	var a futures_orderList_attachAlgoOrds
+	out := map[string]string{}
+	if len(algos) == 1 {
+		a = algos[0]
+		out["attachAlgoId"] = a.AttachAlgoId
+	}
+	base := len(out)
 	leg := func(change *string, current, triggerKey, ordKey, typeKey string) {
 		if change == nil {
 			return
@@ -233,7 +235,7 @@ func attachedAmend(ordID string, algos []futures_orderList_attachAlgoOrds, newTp
 	}
 	leg(newTp, a.TpTriggerPx, "newTpTriggerPx", "newTpOrdPx", "newTpTriggerPxType")
 	leg(newSl, a.SlTriggerPx, "newSlTriggerPx", "newSlOrdPx", "newSlTriggerPxType")
-	if len(out) == 1 {
+	if len(out) == base {
 		return nil, fmt.Errorf("okx amendOrder(attached TP/SL): nothing to change on order %s", ordID)
 	}
 	return out, nil

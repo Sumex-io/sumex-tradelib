@@ -14,6 +14,7 @@ type futures_positionsHistory struct {
 	convert       futures_converts
 	resolveWallet func(ctx context.Context, opts ...utils.RequestOption) (string, error)
 	markets       func(ctx context.Context, opts ...utils.RequestOption) (map[string]Market, error)
+	account       string
 
 	symbol    *string
 	startTime *int64
@@ -58,29 +59,30 @@ func (s *futures_positionsHistory) Do(ctx context.Context, opts ...utils.Request
 	}
 	target := historyLimit(s.limit, katanaHistoryDefaultLimit)
 
-	closing, err := fetchClosingFills(ctx, s.callAPI, wallet, marketFilter, s.startTime, s.endTime, target, opts...)
+	closing, openings, err := fetchClosingFills(ctx, s.callAPI, s.account, wallet, marketFilter, s.startTime, s.endTime, target, opts...)
 	if err != nil {
 		return res, err
 	}
 
 	overrides := resolveIMFOverridesBestEffort(ctx, s.callAPI, wallet, marketFilter, opts...)
 
-	return s.convert.convertPositionsHistory(closing, mkts, overrides), nil
+	return s.convert.convertPositionsHistory(closing, openings, mkts, overrides), nil
 }
 
 // fetchClosingFills collects every closing fill in the window, newest first, and only then trims to
-// target: a flip's closed part needs the fills before it, and most fills close nothing.
+// target: a flip's closed part needs the fills before it, and most fills close nothing. It also
+// returns each close's position opening found within the window.
 func fetchClosingFills(
 	ctx context.Context,
 	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
-	wallet, market string,
+	account, wallet, market string,
 	start, end *int64,
 	target int,
 	opts ...utils.RequestOption,
-) ([]katanaFill, error) {
-	all, err := readKatanaHistory(ctx, callAPI, "/v1/fills", utils.Params{"wallet": wallet}, market, start, end, 0, false, fillTime, fillKey, opts...)
+) ([]katanaFill, map[string]katanaOpening, error) {
+	all, err := readFillsStored(ctx, callAPI, account, wallet, market, start, end, opts...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	held := flipHeldSizes(all)
@@ -96,5 +98,6 @@ func fetchClosingFills(
 		utils.MarkTruncated(ctx)
 		closing = closing[:target]
 	}
-	return closing, nil
+
+	return closing, positionOpenings(all), nil
 }

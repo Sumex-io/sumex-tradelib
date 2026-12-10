@@ -22,6 +22,9 @@ type futures_getOrderList struct {
 
 const katanaOrdersPageCap = katanaMaxPageLimit
 
+// A first read of 100 stays in Katana's 10/s class; only a full one is re-read as a 1/s bundled request.
+const katanaOrdersFirstPage = katanaBundledMinLimit
+
 func (s *futures_getOrderList) Symbol(symbol string) *futures_getOrderList {
 	s.symbol = &symbol
 	return s
@@ -58,6 +61,24 @@ func fetchOpenOrders(
 	wallet, market string,
 	opts ...utils.RequestOption,
 ) ([]katanaOrder, error) {
+	answ, err := fetchOpenOrdersPage(ctx, callAPI, wallet, market, katanaOrdersFirstPage, opts...)
+	if err != nil || len(answ) < katanaOrdersFirstPage {
+		return answ, err
+	}
+	answ, err = fetchOpenOrdersPage(ctx, callAPI, wallet, market, katanaOrdersPageCap, opts...)
+	if err == nil && len(answ) >= katanaOrdersPageCap {
+		log.Printf("katana: GET /v1/orders returned a full %d-order page for wallet=%s market=%q; any further open orders are NOT in this response", katanaOrdersPageCap, wallet, market)
+	}
+	return answ, err
+}
+
+func fetchOpenOrdersPage(
+	ctx context.Context,
+	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error),
+	wallet, market string,
+	limit int,
+	opts ...utils.RequestOption,
+) ([]katanaOrder, error) {
 	nonce, _, err := newNonce()
 	if err != nil {
 		return nil, err
@@ -76,7 +97,7 @@ func fetchOpenOrders(
 	if market != "" {
 		r.SetParam("market", market)
 	}
-	r.SetParam("limit", strconv.Itoa(katanaOrdersPageCap))
+	r.SetParam("limit", strconv.Itoa(limit))
 
 	data, _, err := callAPI(ctx, r, opts...)
 	if err != nil {
@@ -86,9 +107,6 @@ func fetchOpenOrders(
 	var answ []katanaOrder
 	if err := json.Unmarshal(data, &answ); err != nil {
 		return nil, err
-	}
-	if len(answ) >= katanaOrdersPageCap {
-		log.Printf("katana: GET /v1/orders returned a full %d-order page for wallet=%s market=%q; any further open orders are NOT in this response", katanaOrdersPageCap, wallet, market)
 	}
 	return answ, nil
 }
