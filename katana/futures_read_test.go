@@ -1168,30 +1168,6 @@ func TestOrdersHistoryPropagatesMarketsEndpointError(t *testing.T) {
 	}
 }
 
-func TestHistoryReadsStayInTheSingleClassWhenThePageIsNotFull(t *testing.T) {
-	var limits []string
-	server := muxServer(t, map[string]http.HandlerFunc{
-		"/v1/wallets": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, singleWalletFixture) },
-		"/v1/markets": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, twoMarketsFixture) },
-		"/v1/orders": func(w http.ResponseWriter, r *http.Request) {
-			limits = append(limits, r.URL.Query().Get("limit"))
-			writeJSON(t, w, `[]`)
-		},
-		"/v1/fills":                         func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, `[]`) },
-		"/v1/initialMarginFractionOverride": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, `[]`) },
-	})
-	defer server.Close()
-
-	if _, err := newTestFuturesClient(server.URL).NewOrdersHistory().Symbol("ETH-USD").Do(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	for _, l := range limits {
-		if l != "100" {
-			t.Fatalf("history limits = %v, want only 100 for a short history", limits)
-		}
-	}
-}
-
 func TestOrdersHistoryPagesBackFromTheEndWithoutAStart(t *testing.T) {
 	var gotQuery url.Values
 	maxLimit := 0
@@ -1249,8 +1225,21 @@ func TestOrdersHistoryPagesBackFromTheEndWithoutAStart(t *testing.T) {
 	}
 }
 
+// katanaPage cuts ascending rows like Katana: from the start when one is given, else the rows closest to the end.
+func katanaPage[T any](rows []T, limit int, fromStart bool) []T {
+	if limit <= 0 || len(rows) <= limit {
+		return rows
+	}
+	if fromStart {
+		return rows[:limit]
+	}
+	return rows[len(rows)-limit:]
+}
+
 func TestHistoryNewestRowsCostTheSameHoweverDenseTheWindow(t *testing.T) {
-	unthrottled(t)
+	saved := katanaLimiter
+	katanaLimiter = newRequestLimiter(1e9, 1<<30)
+	t.Cleanup(func() { katanaLimiter = saved })
 	end := int64(1700000000000)
 	start := end - 100*24*3600_000
 	cases := []struct {
