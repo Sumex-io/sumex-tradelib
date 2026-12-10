@@ -308,8 +308,10 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 		} else if strings.ToUpper(item.PositionSide) == "SHORT" && strings.ToUpper(item.TradeSide) == "CLOSE" {
 			side = "BUY"
 		}
+		closing := strings.EqualFold(item.ReduceOnly, "YES") || strings.EqualFold(item.TradeSide, "close")
 		if item.PositionSide == "net" {
-			if strings.ToUpper(item.Side) == "SELL" {
+			// One-way: a closing order sits on the side opposite to its own.
+			if (strings.ToUpper(item.Side) == "SELL") != closing {
 				positionSide = "SHORT"
 			}
 		} else {
@@ -323,6 +325,7 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 			// PositionID:    fmt.Sprintf("%d", item.PositionID),
 			Side:         side,
 			PositionSide: positionSide,
+			ReduceOnly:   closing,
 			Type:         strings.ToUpper(item.Type),
 			PositionSize: item.Size,
 			ExecutedSize: item.BaseVolume,
@@ -331,6 +334,9 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 			Status:       strings.ToUpper(item.Status),
 			CreateTime:   utils.StringToInt64(item.Time),
 			UpdateTime:   utils.StringToInt64(item.UpdateTime),
+
+			TakeProfitPrice: utils.PriceOrEmpty(item.PresetTp),
+			StopLossPrice:   utils.PriceOrEmpty(item.PresetSl),
 		})
 	}
 	return out

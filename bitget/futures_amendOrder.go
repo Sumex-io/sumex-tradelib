@@ -3,6 +3,7 @@ package bitget
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -21,6 +22,21 @@ type futures_amendOrder struct {
 	newSize          *string
 	newPrice         *string
 	newСlientOrderID *string
+
+	newTpPrice *string
+	newSlPrice *string
+}
+
+// NewTpPrice changes the take-profit attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewTpPrice(v string) *futures_amendOrder {
+	s.newTpPrice = &v
+	return s
+}
+
+// NewSlPrice changes the stop-loss attached to a pending order; "0" removes it.
+func (s *futures_amendOrder) NewSlPrice(v string) *futures_amendOrder {
+	s.newSlPrice = &v
+	return s
 }
 
 func (s *futures_amendOrder) Symbol(symbol string) *futures_amendOrder {
@@ -65,8 +81,14 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["orderId"] = *s.orderID
 	}
 
-	if s.newSize != nil && strings.TrimSpace(*s.newSize) != "" {
-		m["newSize"] = strings.TrimSpace(*s.newSize)
+	if s.newTpPrice != nil || s.newSlPrice != nil {
+		// Bitget drops preset TP/SL sent together with size/price (ccxt #27660); alone it amends the order in place.
+		if amendTrimmed(s.newSize) != "" || amendTrimmed(s.newPrice) != "" {
+			return res, errors.New("bitget futures amendOrder: change TP/SL in a request without newSize/newPrice")
+		}
+		presetAmend(m, s.newTpPrice, s.newSlPrice)
+	} else if v := amendTrimmed(s.newSize); v != "" {
+		m["newSize"] = v
 	} else {
 		// Bitget re-creates the order and wants size and price together, so a price edit sends what is still open
 		rest, err := s.openRest(ctx, opts...)
@@ -100,6 +122,29 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	}
 
 	return s.convert.convertPlaceOrder(answ.Result), nil
+}
+
+// presetAmend fills the preset legs: an empty or zero price removes the leg ("0"), a leg left nil is not sent.
+func presetAmend(m utils.Params, newTp, newSl *string) {
+	leg := func(change *string, key string) {
+		if change == nil {
+			return
+		}
+		if v := utils.PriceOrEmpty(*change); v != "" {
+			m[key] = v
+		} else {
+			m[key] = "0"
+		}
+	}
+	leg(newTp, "newPresetStopSurplusPrice")
+	leg(newSl, "newPresetStopLossPrice")
+}
+
+func amendTrimmed(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(*v)
 }
 
 func (s *futures_amendOrder) openRest(ctx context.Context, opts ...utils.RequestOption) (string, error) {
