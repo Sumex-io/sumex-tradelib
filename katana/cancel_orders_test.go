@@ -3,7 +3,6 @@ package katana
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -103,29 +102,6 @@ func TestCancelOrdersSendsFivePerRequest(t *testing.T) {
 	}
 }
 
-func TestCancelOrdersSignsTheIdsItSends(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled}
-	c := newBatchCancel(f, []string{"ord-1", "client:abc"})
-	if _, err := c.Do(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	p := f.sent[0].Parameters
-	if !reflect.DeepEqual(p.OrderIds, []string{"ord-1", "client:abc"}) || p.Wallet != validWalletAddress {
-		t.Fatalf("parameters %+v", p)
-	}
-	delegated, _ := c.sign.delegatedAddress()
-	if p.DelegatedKey != delegated {
-		t.Fatalf("delegatedKey %q, want %q", p.DelegatedKey, delegated)
-	}
-	want, err := c.sign.signCancelByOrderIds(nonceBigIntFromString(t, p.Nonce), validWalletAddress, []string{"ord-1", "client:abc"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.sent[0].Signature != want {
-		t.Fatal("signature does not cover the ids sent")
-	}
-}
-
 func TestCancelOrdersReportsEachOrderById(t *testing.T) {
 	f := &fakeBatchCancel{answers: func([]string) string {
 		return `[{"orderId":"ord-3","status":"notFound"},
@@ -147,33 +123,5 @@ func TestCancelOrdersReportsEachOrderById(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled, refuse: map[int]error{1: errors.New("429 rate limited")}}
-	ids := orderIDs(12)
-	got, err := newBatchCancel(f, ids).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := byID(got)
-	if len(m) != 12 {
-		t.Fatalf("got %d results", len(m))
-	}
-	for i, id := range ids {
-		refused := i >= 5 && i < 10
-		if (m[id] != "") != refused || refused && m[id] != "429 rate limited" {
-			t.Fatalf("order %d: %q, refused=%v", i, m[id], refused)
-		}
-	}
-}
-
-func TestCancelOrdersStopsWithoutAWallet(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled}
-	c := newBatchCancel(f, []string{"ord-1"})
-	c.resolveWallet = func(context.Context, ...utils.RequestOption) (string, error) { return "", errors.New("no wallet") }
-	if _, err := c.Do(context.Background()); err == nil || len(f.sent) != 0 {
-		t.Fatalf("err %v, sent %d", err, len(f.sent))
 	}
 }

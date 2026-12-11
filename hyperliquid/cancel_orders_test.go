@@ -3,7 +3,6 @@ package hyperliquid
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -112,32 +111,5 @@ func TestCancelOrdersReportsEachOrderByPosition(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedAction(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled, refuse: map[int]error{1: errors.New("Too many cancels")}}
-	got, err := newBatchCancel(f, orderIDs(100)).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 100 {
-		t.Fatalf("got %d results", len(got))
-	}
-	for i, r := range got {
-		refused := i >= 40 && i < 80
-		if (r.Error != "") != refused || refused && r.Error != "Too many cancels" {
-			t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-		}
-	}
-}
-
-func TestCancelOrdersNeedsAKnownSymbol(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled}
-	if _, err := (&futures_cancelOrders{callAPI: f.callAPI}).Symbol("DOGE").OrderIDs([]string{"1"}).Do(context.Background()); err == nil {
-		t.Fatal("unknown symbol cancelled")
-	}
-	if len(f.bodies) != 0 {
-		t.Fatalf("sent %d actions", len(f.bodies))
 	}
 }

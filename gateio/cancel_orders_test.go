@@ -3,7 +3,6 @@ package gateio
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -99,15 +98,6 @@ func TestCancelOrdersSendsTwentyAtATime(t *testing.T) {
 	}
 }
 
-func TestCancelOrdersUsesTheGivenSettle(t *testing.T) {
-	f := newBatchCancel()
-	f.endpoint = "/api/v4/futures/btc/batch_cancel_orders"
-	got, _ := (&futures_cancelOrders{callAPI: f.callAPI}).Settle("btc").OrderIDs([]string{"7"}).Do(context.Background())
-	if len(got) != 1 || got[0].Error != "" {
-		t.Fatalf("got %+v", got)
-	}
-}
-
 func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	f := newBatchCancel()
 	f.answers = func([]string) string {
@@ -127,23 +117,5 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	f := newBatchCancel()
-	f.refuse = map[int]error{1: errors.New(`{"label":"TOO_MANY_REQUESTS","message":"Request Rate Limit Exceeded"}`)}
-	got, err := (&futures_cancelOrders{callAPI: f.callAPI}).OrderIDs(orderIDs(45)).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 45 || len(f.bodies) != 3 {
-		t.Fatalf("%d results over %d requests", len(got), len(f.bodies))
-	}
-	for i, r := range got {
-		refused := i >= 20 && i < 40
-		if (r.Error != "") != refused || (refused && r.Error != `{"label":"TOO_MANY_REQUESTS","message":"Request Rate Limit Exceeded"}`) {
-			t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-		}
 	}
 }

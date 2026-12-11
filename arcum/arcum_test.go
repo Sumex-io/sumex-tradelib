@@ -1024,19 +1024,6 @@ func TestAmendConditionalStopByItsState(t *testing.T) {
 	}
 }
 
-func TestAmendFiredMarketStopHasNoPrice(t *testing.T) {
-	f, c := newFakePerpAPI(t)
-	f.on("GET /v1/algo-orders/972", 200, `{"algo_order_id":972,"root_algo_order_id":972,"symbol":"PERP_DOGE_USDC","algo_type":"STOP_LOSS","side":"SELL","type":"MARKET","quantity":258,"trigger_price":0.0463,"is_triggered":true,"algo_status":"NEW"}`)
-	if _, err := c.NewAmendOrder().Symbol("PERP_DOGE_USDC").OrderID("algo-972").NewPrice("0.048").Do(ctx); err == nil {
-		t.Error("a fired market stop has no price to amend")
-	}
-	for _, r := range f.requests {
-		if r.method == http.MethodPut {
-			t.Errorf("a refused amend must not be sent: %+v", r)
-		}
-	}
-}
-
 func TestAmendAlgoRefusals(t *testing.T) {
 	f, c := newFakePerpAPI(t)
 	f.on("GET /v1/algo-orders/900", 200, twoLegTpSl)

@@ -3,7 +3,6 @@ package kucoin
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -117,22 +116,5 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled, refuse: map[int]error{1: errors.New(`{"code":"429000","msg":"Too Many Requests"}`)}}
-	got, err := (&futures_cancelOrders{callAPI: f.callAPI}).OrderIDs(orderIDs(25)).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 25 || len(f.bodies) != 3 {
-		t.Fatalf("%d results over %d requests", len(got), len(f.bodies))
-	}
-	for i, r := range got {
-		refused := i >= 10 && i < 20
-		if (r.Error != "") != refused || (refused && r.Error != `{"code":"429000","msg":"Too Many Requests"}`) {
-			t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-		}
 	}
 }

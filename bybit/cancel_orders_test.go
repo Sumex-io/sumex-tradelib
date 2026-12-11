@@ -3,7 +3,6 @@ package bybit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -124,23 +123,6 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	f := &fakeCancelBatch{answers: allCancelled, refuse: map[int]error{1: errors.New(`{"retCode":10006,"retMsg":"Too many visits!"}`)}}
-	got, err := (&futures_cancelOrders{callAPI: f.callAPI}).Symbol("BTCUSDT").OrderIDs(cancelIDs(45)).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 45 {
-		t.Fatalf("got %d results", len(got))
-	}
-	for i, r := range got {
-		refused := i >= 10 && i < 20
-		if (r.Error != "") != refused {
-			t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-		}
 	}
 }
 

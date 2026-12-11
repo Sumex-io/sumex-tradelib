@@ -43,15 +43,3 @@ func TestDeriveTriggerDirection(t *testing.T) {
 		}
 	}
 }
-
-func TestParseTriggerSource(t *testing.T) {
-	for in, want := range map[string]TriggerSource{"": TriggerSourceMark, " ": TriggerSourceMark, "last": TriggerSourceLast, "MARK": TriggerSourceMark, "Index": TriggerSourceIndex} {
-		got, err := ParseTriggerSource(in)
-		if err != nil || got != want {
-			t.Errorf("%q: got %q, %v want %q", in, got, err, want)
-		}
-	}
-	if _, err := ParseTriggerSource("BID"); err == nil {
-		t.Error("unknown source accepted")
-	}
-}

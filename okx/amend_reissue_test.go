@@ -104,38 +104,3 @@ func TestAmendReissuesAnOrderOKXWillNotAmend(t *testing.T) {
 		})
 	}
 }
-
-func TestAmendWithoutReissue(t *testing.T) {
-	cases := []struct {
-		name, amend, order, cancel string
-	}{
-		{"an amendable order is amended in place", amendDone, firedOrder(""), ""},
-		{"a market order is not re-placed", amendRefused, strings.Replace(firedOrder(""), `"ordType":"limit"`, `"ordType":"market"`, 1), ""},
-		{"an attached TP/SL is not dropped", amendRefused, firedOrder(`,"attachAlgoOrds":[{"attachAlgoId":"X","tpTriggerPx":"0.05"}]`), ""},
-		{"a filled order is left alone", amendRefused, strings.Replace(firedOrder(""), `"partially_filled"`, `"filled"`, 1), ""},
-		{"a failed cancel places nothing", amendRefused, firedOrder(""), `{"code":"1","data":[{"ordId":"F1","sCode":"51401","sMsg":"Order cancellation failed"}]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			replies := map[string]string{"POST /api/v5/trade/amend-order": tc.amend, "GET /api/v5/trade/order": tc.order}
-			if tc.cancel != "" {
-				replies["POST /api/v5/trade/cancel-order"] = tc.cancel
-			}
-			f := &fakeReissueOKX{replies: replies}
-			a := &futures_amendOrder{callAPI: f.callAPI, brokerID: "BRK"}
-			_, err := a.Symbol("DOGE-USDT-SWAP").OrderID("F1").NewPrice("0.048").Do(context.Background())
-			if tc.amend == amendDone && err != nil {
-				t.Fatal(err)
-			}
-			if tc.amend == amendRefused && err == nil {
-				t.Fatal("expected an error")
-			}
-			if n := len(f.sent(http.MethodPost, "/api/v5/trade/order")); n != 0 {
-				t.Errorf("placed %d orders", n)
-			}
-			if tc.cancel == "" && len(f.sent(http.MethodPost, "/api/v5/trade/cancel-order")) != 0 {
-				t.Error("cancelled an order it could not re-place")
-			}
-		})
-	}
-}

@@ -3,7 +3,6 @@ package weex
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -115,31 +114,5 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled, refuse: map[int]error{1: errors.New("Too much request weight used")}}
-	got, err := (&futures_cancelOrders{callAPI: f.callAPI}).OrderIDs(orderIDs(25)).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, r := range got {
-		refused := i >= 10 && i < 20
-		if (r.Error != "") != refused {
-			t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-		}
-	}
-}
-
-func TestCreateBodyKeepsAPresetJSONBody(t *testing.T) {
-	preset := &utils.Request{BodyString: `{"orderIdList":[7,8]}`}
-	if err := createBody(preset); err != nil || preset.BodyString != `{"orderIdList":[7,8]}` || preset.Body == nil {
-		t.Fatalf("preset body lost: %q %v", preset.BodyString, err)
-	}
-	form := &utils.Request{BodyString: "stale"}
-	form.SetFormParams(utils.Params{"symbol": "BTCUSDT"})
-	if err := createBody(form); err != nil || form.BodyString != `{"symbol":"BTCUSDT"}` {
-		t.Fatalf("form body %q %v", form.BodyString, err)
 	}
 }

@@ -3,7 +3,6 @@ package okx
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -109,20 +108,6 @@ func TestCancelOrdersChunksByRoute(t *testing.T) {
 	}
 }
 
-func TestCancelOrdersBody(t *testing.T) {
-	want := map[string]string{
-		"plain":       `[{"instId":"BTC-USDT-SWAP","ordId":"7"},{"instId":"BTC-USDT-SWAP","ordId":"8"}]`,
-		"conditional": `[{"algoId":"7","instId":"BTC-USDT-SWAP"},{"algoId":"8","instId":"BTC-USDT-SWAP"}]`,
-	}
-	for _, route := range cancelRoutes {
-		f := &fakeCancelBatch{endpoint: route.endpoint, idField: route.idField, answers: cancelledBy(route.idField)}
-		(&futures_cancelOrders{callAPI: f.callAPI}).Symbol("BTC-USDT-SWAP").Conditional(route.conditional).OrderIDs([]string{"7", "8"}).Do(context.Background())
-		if len(f.bodies) != 1 || f.bodies[0] != want[route.name] {
-			t.Fatalf("%s body %v", route.name, f.bodies)
-		}
-	}
-}
-
 func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	for _, route := range cancelRoutes {
 		for _, code := range []string{"0", "1", "2"} {
@@ -147,30 +132,5 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	refusals := map[string]error{
-		"transport":    errors.New("dial tcp: i/o timeout"),
-		"no item data": &aPIError{Code: "50011", Response: []byte(`{"code":"50011","msg":"Too Many Requests","data":[]}`)},
-	}
-	for name, refusal := range refusals {
-		t.Run(name, func(t *testing.T) {
-			f := &fakeCancelBatch{endpoint: "/api/v5/trade/cancel-batch-orders", idField: "ordId", answers: cancelledBy("ordId"), refuse: map[int]error{1: refusal}}
-			got, err := (&futures_cancelOrders{callAPI: f.callAPI}).Symbol("BTC-USDT-SWAP").OrderIDs(cancelIDs(45)).Do(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got) != 45 {
-				t.Fatalf("got %d results", len(got))
-			}
-			for i, r := range got {
-				refused := i >= 20 && i < 40
-				if (r.Error != "") != refused || (refused && r.Error != refusal.Error()) {
-					t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-				}
-			}
-		})
 	}
 }

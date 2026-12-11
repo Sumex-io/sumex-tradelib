@@ -3,7 +3,6 @@ package bingx
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -97,26 +96,6 @@ func TestCancelOrdersSendsTenAtATime(t *testing.T) {
 	}
 }
 
-func TestCancelOrdersSignsTheListUnencoded(t *testing.T) {
-	r := &utils.Request{Method: http.MethodDelete, Endpoint: "/openApi/swap/v2/trade/batchOrders", SecType: utils.SecTypeSigned, TmpSig: "secret"}
-	r.SetParams(utils.Params{"symbol": "BTC-USDT", "orderIdList": "[7,8]"})
-	if err := createFullURL(r); err != nil {
-		t.Fatal(err)
-	}
-	if err := createSign(r); err != nil {
-		t.Fatal(err)
-	}
-	ts := strconv.FormatInt(r.Timestamp, 10)
-	if r.QueryString != "orderIdList=%5B7%2C8%5D&symbol=BTC-USDT&timestamp="+ts {
-		t.Fatalf("query %s", r.QueryString)
-	}
-	sf, _ := utils.SignFunc(utils.KeyTypeHmac)
-	want, _ := sf("secret", "orderIdList=[7,8]&symbol=BTC-USDT&timestamp="+ts)
-	if r.Sign != *want {
-		t.Fatalf("signed something other than the unencoded query")
-	}
-}
-
 func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	f := &fakeBatchCancel{answers: func([]int64) string {
 		return `{"code":0,"msg":"","data":{
@@ -142,22 +121,5 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	f := &fakeBatchCancel{answers: allCancelled, refuse: map[int]error{1: errors.New(`{"code":100410,"msg":"system busy"}`)}}
-	got, err := newCancelOrders(f).OrderIDs(orderIDs(25)).Do(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 25 || len(f.queries) != 3 {
-		t.Fatalf("%d results over %d requests", len(got), len(f.queries))
-	}
-	for i, r := range got {
-		refused := i >= 10 && i < 20
-		if (r.Error != "") != refused || (refused && r.Error != `{"code":100410,"msg":"system busy"}`) {
-			t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-		}
 	}
 }

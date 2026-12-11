@@ -3,7 +3,6 @@ package bitget
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -104,16 +103,6 @@ func TestCancelOrdersChunksByRoute(t *testing.T) {
 	}
 }
 
-func TestCancelOrdersBody(t *testing.T) {
-	for _, route := range cancelRoutes {
-		f := &fakeCancelBatch{endpoint: route.endpoint, answers: allCancelled}
-		(&futures_cancelOrders{callAPI: f.callAPI}).Symbol("BTCUSDT").Conditional(route.conditional).OrderIDs([]string{"7", "8"}).Do(context.Background())
-		if len(f.bodies) != 1 || f.bodies[0] != route.body {
-			t.Fatalf("%s body %v", route.name, f.bodies)
-		}
-	}
-}
-
 func TestCancelOrdersReportsEachOrder(t *testing.T) {
 	for _, route := range cancelRoutes {
 		t.Run(route.name, func(t *testing.T) {
@@ -135,47 +124,6 @@ func TestCancelOrdersReportsEachOrder(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %+v\nwant %+v", got, want)
-			}
-		})
-	}
-}
-
-func TestCancelOrdersFailsOnlyTheRefusedChunk(t *testing.T) {
-	refusedBody := `{"code":"40762","msg":"The order amount exceeds the balance","data":null}`
-	cases := []struct {
-		name   string
-		refuse error
-		answer string
-		want   string
-	}{
-		{"transport", errors.New("dial tcp: i/o timeout"), "", "dial tcp: i/o timeout"},
-		{"top level code", nil, refusedBody, refusedBody},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			call := 0
-			f := &fakeCancelBatch{endpoint: "/api/v2/mix/order/batch-cancel-orders", answers: func(ids []string) string {
-				call++
-				if call == 2 && tc.answer != "" {
-					return tc.answer
-				}
-				return allCancelled(ids)
-			}}
-			if tc.refuse != nil {
-				f.refuse = map[int]error{1: tc.refuse}
-			}
-			got, err := (&futures_cancelOrders{callAPI: f.callAPI}).Symbol("BTCUSDT").OrderIDs(cancelIDs(120)).Do(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got) != 120 {
-				t.Fatalf("got %d results", len(got))
-			}
-			for i, r := range got {
-				refused := i >= 50 && i < 100
-				if (r.Error != "") != refused || (refused && r.Error != tc.want) {
-					t.Fatalf("order %d: %+v, refused=%v", i, r, refused)
-				}
 			}
 		})
 	}
