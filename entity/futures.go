@@ -202,3 +202,9 @@ type Futures_FundingHistory struct {
 	FundingRate  string `json:"fundingRate,omitempty" bson:"fundingRate,omitempty"`
 	Time         int64  `json:"time" bson:"time"`
 }
+
+// CancelledOrder is one order of a batch cancel; Error is empty when the venue cancelled it.
+type CancelledOrder struct {
+	OrderID string `json:"orderId" bson:"orderId"`
+	Error   string `json:"error,omitempty" bson:"error,omitempty"`
+}
