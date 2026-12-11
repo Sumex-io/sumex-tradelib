@@ -194,7 +194,7 @@ func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {
 }
 
 func (c *FuturesClient) NewAmendOrder() *futures_amendOrder {
-	return &futures_amendOrder{callAPI: c.callAPI}
+	return &futures_amendOrder{callAPI: c.callAPI, brokerID: c.BrokerID}
 }
 
 func (c *FuturesClient) NewPlaceOrder() *futures_placeOrder {
