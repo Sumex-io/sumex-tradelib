@@ -112,7 +112,8 @@ func markKucoinStopOrders(out []entity.Futures_OrdersHistory, stopItems []future
 	}
 
 	for _, so := range stopItems {
-		isTP, isSL := kucoinStopFlags(so.Side, so.Stop)
+		kind := classifyStop(so.Side, so.Stop, so.ClientOid, so.ReduceOnly, so.CloseOrder)
+		isTP, isSL := kind == stopKindTakeProfit, kind == stopKindStopLoss
 		if !isTP && !isSL {
 			continue
 		}
@@ -121,6 +122,9 @@ func markKucoinStopOrders(out []entity.Futures_OrdersHistory, stopItems []future
 			if idx, ok = indexByOrderID[so.ID]; so.ID == "" || !ok {
 				continue
 			}
+		}
+		if out[idx].Conditional {
+			continue
 		}
 		if isTP {
 			out[idx].TpOrder = true
@@ -260,6 +264,7 @@ type futures_ordersHistory_Response struct {
 	Price         string  `json:"price"`
 	Stop          string  `json:"stop"`
 	StopPrice     string  `json:"stopPrice"`
+	StopPriceType string  `json:"stopPriceType"`
 	AvgDealPrice  string  `json:"avgDealPrice"`
 	Liquidity     string  `json:"liquidity"`
 	Size          float64 `json:"size"`
@@ -303,5 +308,6 @@ type futures_stopOrderHistory struct {
 	UpdatedAt     int64   `json:"updatedAt"`
 	StopTriggered bool    `json:"stopTriggered"`
 	CloseOrder    bool    `json:"closeOrder"`
+	ReduceOnly    bool    `json:"reduceOnly"`
 	IsActive      bool    `json:"isActive"`
 }

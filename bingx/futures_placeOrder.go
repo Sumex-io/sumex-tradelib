@@ -36,6 +36,19 @@ type futures_placeOrder struct {
 	tpPrice        *string
 	slPrice        *string
 	entirePosition *bool
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
@@ -128,6 +141,13 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	// минимальная валидация: нельзя одновременно TP и SL
 	if isTP && isSL {
 		return res, errors.New("bingx futures_placeOrder: TpOrder and SlOrder cannot both be true")
+	}
+
+	if s.triggerPrice != nil && strings.TrimSpace(*s.triggerPrice) != "" {
+		if isTP || isSL || s.tpPrice != nil || s.slPrice != nil {
+			return res, errors.New("bingx futures_placeOrder: a conditional order cannot carry TP/SL")
+		}
+		return s.placeConditional(ctx, r, m, opts...)
 	}
 
 	if isTP || isSL {
@@ -376,9 +396,9 @@ func bingxAttachedTpsl(orderType, stopPrice string) (string, error) {
 
 type futures_placeOrder_Response_Extra struct {
 	Order struct {
-		Symbol        string `json:"symbol"`
-		OrderID       any    `json:"orderId"`
-		ClientOrderId any    `json:"clientOrderId"`
+		Symbol        string          `json:"symbol"`
+		OrderID       utils.NumString `json:"orderId"`
+		ClientOrderId *string         `json:"clientOrderId"`
 	} `json:"order"`
 }
 
@@ -388,4 +408,107 @@ type futures_placeOrder_Response struct {
 		OrderID       int64  `json:"orderId"`
 		ClientOrderId string `json:"clientOrderId"`
 	} `json:"order"`
+}
+
+var bingxWorkingType = map[utils.TriggerSource]string{
+	utils.TriggerSourceLast: "CONTRACT_PRICE",
+	utils.TriggerSourceMark: "MARK_PRICE",
+}
+
+func (s *futures_placeOrder) placeConditional(ctx context.Context, r *utils.Request, m utils.Params, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
+	if s.symbol == nil || s.side == nil {
+		return nil, errors.New("bingx futures_placeOrder: symbol and side are required for a conditional order")
+	}
+	source, err := utils.ParseTriggerSource(derefString(s.triggerBy))
+	if err != nil {
+		return nil, fmt.Errorf("bingx futures_placeOrder: %w", err)
+	}
+	workingType, supported := bingxWorkingType[source]
+	if !supported {
+		return nil, fmt.Errorf("bingx futures_placeOrder: unsupported triggerBy %q", source)
+	}
+	market := s.orderType != nil && *s.orderType == entity.OrderTypeMarket
+	if !market && (s.price == nil || utils.PriceOrEmpty(*s.price) == "") {
+		return nil, errors.New("bingx futures_placeOrder: a limit conditional order needs a price")
+	}
+	trigger := strings.TrimSpace(*s.triggerPrice)
+
+	current, err := s.currentPrice(ctx, source, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := utils.DeriveTriggerDirection(trigger, current); err != nil {
+		return nil, err
+	}
+
+	m["symbol"] = *s.symbol
+	m["side"] = strings.ToUpper(string(*s.side))
+	m["type"] = "TRIGGER_LIMIT"
+	if market {
+		m["type"] = "TRIGGER_MARKET"
+	}
+	m["stopPrice"] = trigger
+	m["workingType"] = workingType
+	if !market {
+		m["price"] = strings.TrimSpace(*s.price)
+	}
+	if s.size != nil {
+		m["quantity"] = *s.size
+	}
+	hedge := s.hedgeMode != nil && *s.hedgeMode
+	if hedge && s.positionSide != nil {
+		m["positionSide"] = strings.ToUpper(string(*s.positionSide))
+	}
+	if !hedge && s.reduce != nil && *s.reduce {
+		m["reduceOnly"] = "true"
+	}
+	if s.clientOrderID != nil {
+		m["clientOrderId"] = *s.clientOrderID
+	}
+	r.SetParams(m)
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return nil, markRejection(err)
+	}
+	var answ struct {
+		Result futures_placeOrder_Response_Extra `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return nil, err
+	}
+	return s.convert.convertPlaceOrder_extra(answ.Result), nil
+}
+
+func (s *futures_placeOrder) currentPrice(ctx context.Context, source utils.TriggerSource, opts ...utils.RequestOption) (string, error) {
+	endpoint := "/openApi/swap/v2/quote/premiumIndex"
+	if source == utils.TriggerSourceLast {
+		endpoint = "/openApi/swap/v2/quote/ticker"
+	}
+	r := &utils.Request{Method: http.MethodGet, Endpoint: endpoint, SecType: utils.SecTypeNone}
+	r.SetParams(utils.Params{"symbol": *s.symbol})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return "", err
+	}
+	var answ struct {
+		Data struct {
+			LastPrice json.Number `json:"lastPrice"`
+			MarkPrice json.Number `json:"markPrice"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return "", fmt.Errorf("bingx futures_placeOrder: read %s price of %s: %w", source, *s.symbol, err)
+	}
+	if source == utils.TriggerSourceLast {
+		return answ.Data.LastPrice.String(), nil
+	}
+	return answ.Data.MarkPrice.String(), nil
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

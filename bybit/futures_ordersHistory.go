@@ -173,6 +173,7 @@ type futures_ordersHistory_Row struct {
 	CumExecQty     string            `json:"cumExecQty"`
 	Price          string            `json:"price"`
 	TriggerPrice   string            `json:"triggerPrice"`
+	TriggerBy      string            `json:"triggerBy"`
 	AvgPrice       string            `json:"avgPrice"`
 	CumExecFee     string            `json:"cumExecFee"`
 	CumFeeDetail   map[string]string `json:"cumFeeDetail"`

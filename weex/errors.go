@@ -1,6 +1,7 @@
 package weex
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 
@@ -19,6 +20,32 @@ var codeReplies = map[int64]utils.ErrorReply{
 }
 
 const notFoundCode = 3
+
+// Applied only to a conditional placement. 40750 is the plan-order cap of WEEX's contract code table.
+var rejectionMarkers = map[string]string{
+	"40750": utils.ConditionalOrdersLimit,
+}
+
+// v3 answers the 201st open conditional order with the generic -1191, which on a reduce-only order means a close-size conflict.
+const openingCapCode = "-1191"
+
+func markRejection(err error, reduceOnly bool) error {
+	if err == nil {
+		return nil
+	}
+	venue, ok := ParseError(err.Error())
+	if !ok {
+		return err
+	}
+	marker, known := rejectionMarkers[venue.Code]
+	if !known && venue.Code == openingCapCode && !reduceOnly {
+		marker, known = utils.ConditionalOrdersLimit, true
+	}
+	if known {
+		return errors.New(marker + ": " + venue.Message)
+	}
+	return err
+}
 
 var notSupported = regexp.MustCompile(`(?i)not supported`)
 

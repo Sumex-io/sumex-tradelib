@@ -589,6 +589,9 @@ type gateio_priceOrderInitialHistory struct {
 	ReduceOnly bool   `json:"reduce_only"`
 	Close      bool   `json:"close"`
 	AutoSize   string `json:"auto_size"`
+
+	IsReduceOnly bool `json:"is_reduce_only"`
+	IsClose      bool `json:"is_close"`
 }
 
 type gateio_priceOrderTriggerHistory struct {
@@ -688,6 +691,11 @@ func convertGateioFinishedPriceOrdersToHistory(in []gateio_priceOrderHistory_Res
 			continue
 		}
 
+		if isConditionalPriceOrder(po.OrderType, po.Initial.Close || po.Initial.IsClose, po.Initial.AutoSize) {
+			out = append(out, conditionalPriceOrderHistoryRow(po))
+			continue
+		}
+
 		side := ""
 		positionSide := ""
 
@@ -763,4 +771,32 @@ func convertGateioFinishedPriceOrdersToHistory(in []gateio_priceOrderHistory_Res
 	}
 
 	return out
+}
+
+func conditionalPriceOrderHistoryRow(po gateio_priceOrderHistory_Response) entity.Futures_OrdersHistory {
+	side, positionSide, closing := gateioOrderSides(po.Initial.Size, po.Initial.ReduceOnly || po.Initial.IsReduceOnly, "")
+	price, orderType := conditionalExecution(po.Initial.Price)
+	size := utils.Int64ToString(absInt64(po.Initial.Size))
+	updated := int64(po.Finish_time * 1000.0)
+	if updated == 0 {
+		updated = int64(po.Create_time * 1000.0)
+	}
+	return entity.Futures_OrdersHistory{
+		Symbol:        po.Initial.Contract,
+		OrderID:       utils.Int64ToString(po.ID),
+		ClientOrderID: po.Initial.Text,
+		Side:          side,
+		PositionSide:  positionSide,
+		PositionSize:  size,
+		ExecutedSize:  size,
+		Price:         price,
+		Type:          orderType,
+		Status:        strings.ToUpper(po.Status),
+		CreateTime:    int64(po.Create_time * 1000.0),
+		UpdateTime:    updated,
+		ReduceOnly:    closing,
+		Conditional:   true,
+		TriggerPrice:  po.Trigger.Price,
+		TriggerBy:     triggerSourceFromGateio(po.Trigger.PriceType),
+	}
 }

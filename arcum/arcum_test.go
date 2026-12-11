@@ -439,7 +439,7 @@ func TestOrderListMergesRegularAndTpSlOrders(t *testing.T) {
 	if sl.OrderID != "900" || !sl.SlOrder || sl.Type != "STOP" || sl.Price != "55000" {
 		t.Errorf("sl = %+v", sl)
 	}
-	if stop.OrderID != "algo-950" || stop.Type != "STOP_MARKET" || stop.PositionSide != "LONG" || stop.TpOrder || stop.SlOrder {
+	if stop.OrderID != "algo-950" || stop.Type != "MARKET" || stop.Price != "" || !stop.Conditional || stop.TriggerPrice != "75000" || stop.PositionSide != "LONG" || stop.TpOrder || stop.SlOrder {
 		t.Errorf("stop = %+v", stop)
 	}
 	if r := f.only(t, "GET", "/v1/algo-orders"); r.uri != "/v1/algo-orders?size=100&status=INCOMPLETE" {
@@ -988,6 +988,55 @@ func TestAmendAlgoRefEntryAndStop(t *testing.T) {
 	}
 }
 
+func TestAmendConditionalStopByItsState(t *testing.T) {
+	cases := []struct {
+		name, root, want string
+	}{
+		{"untriggered stop-loss root moves its trigger",
+			`{"algo_order_id":971,"root_algo_order_id":971,"symbol":"PERP_DOGE_USDC","algo_type":"STOP_LOSS","side":"SELL","type":"LIMIT","price":0.0477,"quantity":258,"trigger_price":0.0463,"is_triggered":false}`,
+			`{"trigger_price":0.048}`},
+		{"untriggered take-profit root moves its trigger",
+			`{"algo_order_id":971,"root_algo_order_id":971,"symbol":"PERP_DOGE_USDC","algo_type":"TAKE_PROFIT","side":"BUY","type":"MARKET","quantity":258,"trigger_price":0.0469,"is_triggered":false}`,
+			`{"trigger_price":0.048}`},
+		{"fired stop-loss limit moves its resting price",
+			`{"algo_order_id":971,"root_algo_order_id":971,"symbol":"PERP_DOGE_USDC","algo_type":"STOP_LOSS","side":"SELL","type":"LIMIT","price":0.04767,"quantity":258,"trigger_price":0.04627,"is_triggered":true,"algo_status":"NEW"}`,
+			`{"price":0.048}`},
+		{"fired take-profit limit moves its resting price",
+			`{"algo_order_id":971,"root_algo_order_id":971,"symbol":"PERP_DOGE_USDC","algo_type":"TAKE_PROFIT","side":"BUY","type":"LIMIT","price":0.0454,"quantity":258,"trigger_price":0.0468,"is_triggered":true,"algo_status":"NEW"}`,
+			`{"price":0.048}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newFakePerpAPI(t)
+			f.on("GET /v1/algo-orders/971", 200, tc.root)
+			f.on("PUT /v1/algo-orders/971", 200, `{}`)
+			got, err := c.NewAmendOrder().Symbol("PERP_DOGE_USDC").OrderID("algo-971").NewPrice("0.048").Do(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].OrderID != "algo-971" {
+				t.Errorf("order id = %s", got[0].OrderID)
+			}
+			if r := f.only(t, "PUT", "/v1/algo-orders/971"); r.body != tc.want {
+				t.Errorf("body\n got %s\nwant %s", r.body, tc.want)
+			}
+		})
+	}
+}
+
+func TestAmendFiredMarketStopHasNoPrice(t *testing.T) {
+	f, c := newFakePerpAPI(t)
+	f.on("GET /v1/algo-orders/972", 200, `{"algo_order_id":972,"root_algo_order_id":972,"symbol":"PERP_DOGE_USDC","algo_type":"STOP_LOSS","side":"SELL","type":"MARKET","quantity":258,"trigger_price":0.0463,"is_triggered":true,"algo_status":"NEW"}`)
+	if _, err := c.NewAmendOrder().Symbol("PERP_DOGE_USDC").OrderID("algo-972").NewPrice("0.048").Do(ctx); err == nil {
+		t.Error("a fired market stop has no price to amend")
+	}
+	for _, r := range f.requests {
+		if r.method == http.MethodPut {
+			t.Errorf("a refused amend must not be sent: %+v", r)
+		}
+	}
+}
+
 func TestAmendAlgoRefusals(t *testing.T) {
 	f, c := newFakePerpAPI(t)
 	f.on("GET /v1/algo-orders/900", 200, twoLegTpSl)
@@ -1181,7 +1230,7 @@ func TestOrdersHistoryListsWhatAlgoOrdersPlaced(t *testing.T) {
 		// F24: the entry under the id placeOrder returned.
 		{"algo-71290892", "LIMIT", "BUY", "LONG", "221", "221", "0.05549", "0.05539", "FILLED", false, false, 1796307013000},
 		{"10000000320", "MARKET", "BUY", "LONG", "442", "442", "", "", "FILLED", false, false, 1796307007009},
-		{"algo-500", "STOP_MARKET", "SELL", "LONG", "10", "", "0.05", "", "CANCELLED", false, false, 1796306000000},
+		{"algo-500", "MARKET", "SELL", "LONG", "10", "", "", "", "CANCELLED", false, false, 1796306000000},
 	}
 	if !reflect.DeepEqual(rows, want) {
 		t.Errorf("rows\n got %+v\nwant %+v", rows, want)

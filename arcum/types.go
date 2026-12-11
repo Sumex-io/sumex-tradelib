@@ -182,29 +182,30 @@ type ordersResponse struct {
 // is_activated is false on a leg switched off by an edit (Orderly's way of cancelling one leg of
 // two); absent, the leg is taken as live.
 type algoOrderRow struct {
-	AlgoOrderID     num            `json:"algo_order_id"`
-	RootAlgoOrderID num            `json:"root_algo_order_id"`
-	ClientOrderID   flexString     `json:"client_order_id"`
-	Symbol          string         `json:"symbol"`
-	AlgoType        string         `json:"algo_type"`
-	Side            string         `json:"side"`
-	Type            string         `json:"type"`
-	Quantity        num            `json:"quantity"`
-	TriggerPrice    num            `json:"trigger_price"`
-	Price           num            `json:"price"`
-	IsTriggered     flexBool       `json:"is_triggered"`
-	IsActivated     *flexBool      `json:"is_activated"`
-	AlgoStatus      string         `json:"algo_status"`
-	ReduceOnly      bool           `json:"reduce_only"`
-	ExecutedQty     num            `json:"total_executed_quantity"`
-	AvgExecPrice    num            `json:"average_executed_price"`
-	TotalFee        num            `json:"total_fee"`
-	FeeAsset        string         `json:"fee_asset"`
-	TriggerTime     num            `json:"trigger_time"`
-	MarginMode      string         `json:"margin_mode"`
-	CreatedTime     num            `json:"created_time"`
-	UpdatedTime     num            `json:"updated_time"`
-	ChildOrders     []algoOrderRow `json:"child_orders"`
+	AlgoOrderID      num            `json:"algo_order_id"`
+	RootAlgoOrderID  num            `json:"root_algo_order_id"`
+	ClientOrderID    flexString     `json:"client_order_id"`
+	Symbol           string         `json:"symbol"`
+	AlgoType         string         `json:"algo_type"`
+	Side             string         `json:"side"`
+	Type             string         `json:"type"`
+	Quantity         num            `json:"quantity"`
+	TriggerPrice     num            `json:"trigger_price"`
+	TriggerPriceType string         `json:"trigger_price_type"`
+	Price            num            `json:"price"`
+	IsTriggered      flexBool       `json:"is_triggered"`
+	IsActivated      *flexBool      `json:"is_activated"`
+	AlgoStatus       string         `json:"algo_status"`
+	ReduceOnly       bool           `json:"reduce_only"`
+	ExecutedQty      num            `json:"total_executed_quantity"`
+	AvgExecPrice     num            `json:"average_executed_price"`
+	TotalFee         num            `json:"total_fee"`
+	FeeAsset         string         `json:"fee_asset"`
+	TriggerTime      num            `json:"trigger_time"`
+	MarginMode       string         `json:"margin_mode"`
+	CreatedTime      num            `json:"created_time"`
+	UpdatedTime      num            `json:"updated_time"`
+	ChildOrders      []algoOrderRow `json:"child_orders"`
 }
 
 type algoOrdersResponse struct {

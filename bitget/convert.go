@@ -348,6 +348,10 @@ func (c *futures_converts) convertPlanOrderList(in futures_planOrderList) (out [
 	}
 
 	for _, item := range in.Orders {
+		if strings.EqualFold(item.PlanType, planTypeNormal) {
+			out = append(out, convertNormalPlanOrder(item))
+			continue
+		}
 		side := strings.ToUpper(item.Side)
 		positionSide := "LONG"
 
@@ -413,6 +417,68 @@ func (c *futures_converts) convertPlanOrderList(in futures_planOrderList) (out [
 	}
 
 	return out
+}
+
+func convertNormalPlanOrder(item futures_planOrder) entity.Futures_OrdersList {
+	side := strings.ToUpper(item.Side)
+	closing := strings.EqualFold(item.TradeSide, "close")
+	positionSide := strings.ToUpper(item.PosSide)
+	if closing && positionSide == "LONG" {
+		side = "SELL"
+	} else if closing && positionSide == "SHORT" {
+		side = "BUY"
+	}
+	if item.PosSide == "" || strings.EqualFold(item.PosSide, "net") {
+		positionSide = "LONG"
+		if side == "SELL" {
+			positionSide = "SHORT"
+		}
+	}
+	orderType, price := planExecution(item.OrderType, item.Price, item.ExecutePrice)
+	status := strings.ToUpper(item.Status)
+	if status == "" || strings.EqualFold(item.Status, "live") || strings.EqualFold(item.Status, "not_trigger") {
+		status = "UNTRIGGERED"
+	}
+	marginMode := ""
+	switch strings.ToLower(item.MarginMode) {
+	case "crossed":
+		marginMode = string(entity.MarginModeTypeCross)
+	case "isolated":
+		marginMode = string(entity.MarginModeTypeIsolated)
+	}
+	return entity.Futures_OrdersList{
+		Symbol:        item.Symbol,
+		OrderID:       item.OrderId,
+		ClientOrderID: item.ClientOid,
+		Side:          side,
+		PositionSide:  positionSide,
+		Type:          orderType,
+		PositionSize:  item.Size,
+		ExecutedSize:  "0",
+		Price:         price,
+		Status:        status,
+		MarginMode:    marginMode,
+		ReduceOnly:    closing,
+		CreateTime:    utils.StringToInt64(item.CTime),
+		UpdateTime:    utils.StringToInt64(item.UTime),
+		Conditional:   true,
+		TriggerPrice:  item.TriggerPrice,
+		TriggerBy:     triggerSourceFromBitget(item.TriggerType),
+	}
+}
+
+func planExecution(orderType, price, executePrice string) (string, string) {
+	if strings.EqualFold(orderType, "market") {
+		return string(entity.OrderTypeMarket), ""
+	}
+	px := utils.PriceOrEmpty(price)
+	if px == "" {
+		px = utils.PriceOrEmpty(executePrice)
+	}
+	if px == "" {
+		return string(entity.OrderTypeMarket), ""
+	}
+	return string(entity.OrderTypeLimit), px
 }
 
 func (c *futures_converts) convertPositions(answ []futures_Position) (res []entity.Futures_Positions) {

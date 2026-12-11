@@ -98,6 +98,10 @@ type Futures_OrdersHistory struct {
 	TpOrder    bool  `json:"tpOrder" bson:"tpOrder"`
 	SlOrder    bool  `json:"slOrder" bson:"slOrder"`
 	ReduceOnly bool  `json:"reduceOnly,omitempty" bson:"reduceOnly,omitempty"`
+
+	Conditional  bool   `json:"conditional,omitempty" bson:"conditional,omitempty"`
+	TriggerPrice string `json:"triggerPrice,omitempty" bson:"triggerPrice,omitempty"`
+	TriggerBy    string `json:"triggerBy,omitempty" bson:"triggerBy,omitempty"`
 }
 
 type Futures_ExecutionsHistory struct {
@@ -183,6 +187,10 @@ type Futures_OrdersList struct {
 	ParentOrderID   string `json:"parentOrderId,omitempty" bson:"parentOrderId,omitempty"`
 	// TpSlHidden: the order carries an attached TP/SL whose prices the venue does not report.
 	TpSlHidden bool `json:"tpSlHidden,omitempty" bson:"tpSlHidden,omitempty"`
+
+	Conditional  bool   `json:"conditional,omitempty" bson:"conditional,omitempty"`
+	TriggerPrice string `json:"triggerPrice,omitempty" bson:"triggerPrice,omitempty"`
+	TriggerBy    string `json:"triggerBy,omitempty" bson:"triggerBy,omitempty"`
 }
 
 type Futures_FundingHistory struct {

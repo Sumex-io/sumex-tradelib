@@ -1,6 +1,10 @@
 package gateio
 
-import "github.com/Sumex-io/sumex-tradelib/utils"
+import (
+	"errors"
+
+	"github.com/Sumex-io/sumex-tradelib/utils"
+)
 
 var readableErrors = map[string]string{
 	"POSITION_HOLDING":               "Close the open position before changing this setting",
@@ -18,6 +22,32 @@ var readableErrors = map[string]string{
 var labelReplies = map[string]string{
 	"BALANCE_NOT_ENOUGH": utils.InsufficientBalanceText,
 	"INVALID_API_KEY":    utils.InvalidAPIKeyText,
+}
+
+// Only a conditional placement marks these: TP/SL keeps its readable text for the same labels.
+var rejectionMarkers = map[string]string{
+	"AUTO_TRIGGER_PRICE_GREATE_LAST": utils.TriggerAlreadyCrossed,
+	"AUTO_TRIGGER_PRICE_LESS_LAST":   utils.TriggerAlreadyCrossed,
+	"TOO_MANY_ORDERS":                utils.ConditionalOrdersLimit,
+}
+
+func markRejection(err error) error {
+	if err == nil {
+		return nil
+	}
+	venue, ok := ParseError(err.Error())
+	if !ok {
+		return err
+	}
+	marker, known := rejectionMarkers[venue.Label]
+	if !known {
+		return err
+	}
+	message := venue.Message
+	if message == "" {
+		message = venue.Label
+	}
+	return errors.New(marker + ": " + message)
 }
 
 // ParseError reads Gate's {label, message, detail} body out of the text aPIError carries.

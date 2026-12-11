@@ -20,6 +20,13 @@ type futures_cancelOrder struct {
 	isTpSl  *bool
 	isTp    *bool
 	isSl    *bool
+
+	conditional *bool
+}
+
+func (s *futures_cancelOrder) Conditional(v bool) *futures_cancelOrder {
+	s.conditional = &v
+	return s
 }
 
 func (s *futures_cancelOrder) IsTpSl(v bool) *futures_cancelOrder {
@@ -48,6 +55,10 @@ func (s *futures_cancelOrder) Symbol(symbol string) *futures_cancelOrder {
 }
 
 func (s *futures_cancelOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
+	if s.conditional != nil && *s.conditional {
+		return s.cancelConditional(ctx, opts...)
+	}
+
 	isPlane := s.isTpSl != nil && *s.isTpSl
 
 	if (s.isTp != nil && *s.isTp == true) || (s.isSl != nil && *s.isSl == true) {
@@ -187,4 +198,45 @@ type futures_cancelPlan_Fail struct {
 	ClientOid string `json:"clientOid"`
 	ErrorCode string `json:"errorCode"`
 	ErrorMsg  string `json:"errorMsg"`
+}
+
+// orderIdList, not a top-level orderId: without the list cancel-plan-order cancels every plan of the symbol.
+func (s *futures_cancelOrder) cancelConditional(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
+	if s.symbol == nil || *s.symbol == "" || s.orderID == nil || *s.orderID == "" {
+		return res, errors.New("bitget futures_cancelOrder: a conditional cancel needs symbol and orderId")
+	}
+	list, err := json.Marshal([]map[string]string{{"orderId": *s.orderID}})
+	if err != nil {
+		return res, err
+	}
+	r := &utils.Request{
+		Method:   http.MethodPost,
+		Endpoint: "/api/v2/mix/order/cancel-plan-order",
+		SecType:  utils.SecTypeSigned,
+	}
+	r.SetFormParams(utils.Params{
+		"productType": "USDT-FUTURES",
+		"marginCoin":  "USDT",
+		"symbol":      *s.symbol,
+		"planType":    planTypeNormal,
+		"orderIdList": string(list),
+	})
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return res, err
+	}
+	var answ futures_cancelPlan_Wrapper
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return res, err
+	}
+	if answ.Code != "" && answ.Code != successCode {
+		return res, errors.New(string(data))
+	}
+	for _, it := range answ.Data.SuccessList {
+		if it.OrderId == *s.orderID {
+			return []entity.PlaceOrder{{OrderID: it.OrderId, ClientOrderID: it.ClientOid, Ts: time.Now().UnixMilli()}}, nil
+		}
+	}
+	return res, errors.New(string(data))
 }
