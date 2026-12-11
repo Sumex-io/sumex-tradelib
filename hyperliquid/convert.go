@@ -440,6 +440,7 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder, f
 	}
 
 	out = make([]entity.Futures_OrdersHistory, 0, len(in))
+	armedAt := hlTriggerPrices(in)
 
 	for _, item := range in {
 		coin := strings.TrimSpace(item.Order.Coin)
@@ -475,8 +476,13 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder, f
 
 		rawType := strings.ToUpper(strings.TrimSpace(item.Order.OrderType))
 		tc := strings.ToUpper(strings.TrimSpace(item.Order.TriggerCondition))
+		isTrigger := item.Order.IsTrigger || strings.Contains(rawType, "TAKE") || strings.Contains(rawType, "STOP")
+		conditional := isConditionalTrigger(isTrigger, item.Order.IsPositionTpsl, item.Order.ReduceOnly, item.clientOrderID())
 
 		switch {
+		case conditional:
+			orderType = conditionalExecution(rawType)
+
 		case strings.Contains(rawType, "TAKE PROFIT"),
 			strings.Contains(rawType, "TAKE"):
 			tpOrder = true
@@ -508,7 +514,16 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder, f
 			realised = hlDecimalString(f.closedPnl, hlHistoryAmountDecimals)
 		}
 
-		if item.Order.IsTrigger &&
+		triggerPrice, triggerBy := "", ""
+		if conditional {
+			triggerPrice, triggerBy = utils.PriceOrEmpty(item.Order.TriggerPx), string(utils.TriggerSourceMark)
+			if triggerPrice == "" {
+				triggerPrice = armedAt[item.Order.Oid]
+			}
+			if orderType == string(entity.OrderTypeMarket) {
+				price = ""
+			}
+		} else if item.Order.IsTrigger &&
 			strings.TrimSpace(item.Order.TriggerPx) != "" &&
 			strings.TrimSpace(item.Order.TriggerPx) != "0.0" {
 			price = strings.TrimSpace(item.Order.TriggerPx)
@@ -535,6 +550,9 @@ func (c *futures_converts) convertFuturesOrdersHistory(in []hlHistoricalOrder, f
 			TpOrder:        tpOrder,
 			SlOrder:        slOrder,
 			ReduceOnly:     reduceOnly,
+			Conditional:    conditional,
+			TriggerPrice:   triggerPrice,
+			TriggerBy:      triggerBy,
 		})
 	}
 
@@ -688,14 +706,20 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 
 		tpOrder := false
 		slOrder := false
+		conditional := isConditionalTrigger(o.IsTrigger, o.IsPositionTpsl, o.ReduceOnly, o.Cloid+o.C)
 
 		switch isTP, isSL := o.triggerKind(); {
+		case conditional:
+			typ = conditionalExecution(o.OrderType)
 		case isTP:
 			typ = string(entity.OrderTypeTakeProfit)
 			tpOrder = true
 		case isSL:
 			typ = string(entity.OrderTypeStop)
 			slOrder = true
+		case !o.IsTrigger:
+			// A fired trigger keeps its "Stop Limit" type while it rests in the book as a plain order
+			typ = conditionalExecution(typ)
 		}
 
 		reduceOnly := o.ReduceOnly || tpOrder || slOrder
@@ -714,7 +738,13 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 		}
 
 		price := strings.TrimSpace(o.LimitPx)
-		if o.IsTrigger && strings.TrimSpace(o.TriggerPx) != "" {
+		status, triggerPrice, triggerBy := "NEW", "", ""
+		if conditional {
+			status, triggerPrice, triggerBy = "UNTRIGGERED", utils.PriceOrEmpty(o.TriggerPx), string(utils.TriggerSourceMark)
+			if typ == string(entity.OrderTypeMarket) {
+				price = ""
+			}
+		} else if o.IsTrigger && strings.TrimSpace(o.TriggerPx) != "" {
 			price = strings.TrimSpace(o.TriggerPx)
 		}
 
@@ -735,7 +765,7 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 			Price:         price,
 			Leverage:      "",
 			Type:          typ,
-			Status:        "NEW",
+			Status:        status,
 			CreateTime:    o.Timestamp,
 			UpdateTime:    o.Timestamp,
 			MarginMode:    "",
@@ -746,6 +776,10 @@ func (c *futures_converts) convertFuturesOrderList(in []hlFrontendOpenOrderFutur
 			TakeProfitPrice: tp,
 			StopLossPrice:   sl,
 			ParentOrderID:   parentOrderID,
+
+			Conditional:  conditional,
+			TriggerPrice: triggerPrice,
+			TriggerBy:    triggerBy,
 		})
 	}
 

@@ -490,21 +490,30 @@ func toAlgoOrders(root algoOrderRow) []entity.Futures_OrdersList {
 		return out
 	}
 
-	switch strings.ToUpper(root.AlgoType) {
+	switch algoKind(root) {
 	case "TP_SL", "POSITIONAL_TP_SL":
 		if root.IsTriggered {
 			return nil
 		}
 		return legRows(root)
 	case "STOP":
-		if root.IsTriggered {
-			// A triggered stop has become a regular order, which GET /v1/orders already lists.
-			return nil
-		}
 		row := base(root, root.Quantity)
 		row.OrderID = algoOrderRef(rootID)
 		row.PositionSide = derivePositionSide(row.Side, root.ReduceOnly)
-		row.Type = triggerOrderType(false, root.Type)
+		row.Type, row.Price = stopExecution(root)
+		row.ReduceOnly = root.ReduceOnly
+		if root.IsTriggered {
+			// Orderly keeps a fired stop as this algo order, not in GET /v1/orders, while it rests in the book
+			if row.Status != "NEW" && row.Status != "PARTIAL_FILLED" {
+				return nil
+			}
+			row.ExecutedSize = root.ExecutedQty.String()
+			return []entity.Futures_OrdersList{row}
+		}
+		row.Status = "UNTRIGGERED"
+		row.Conditional = true
+		row.TriggerPrice = root.TriggerPrice.String()
+		row.TriggerBy = triggerSourceFromArcum(root.TriggerPriceType)
 		return []entity.Futures_OrdersList{row}
 	case "BRACKET":
 		if !root.IsTriggered {
@@ -640,7 +649,7 @@ func toAlgoHistory(root algoOrderRow, seen map[string]bool) []entity.Futures_Ord
 		}
 	}
 
-	switch strings.ToUpper(root.AlgoType) {
+	switch algoKind(root) {
 	case "BRACKET":
 		r := row(root)
 		r.PositionSide = derivePositionSide(r.Side, false)
@@ -649,10 +658,12 @@ func toAlgoHistory(root algoOrderRow, seen map[string]bool) []entity.Futures_Ord
 		legs(root)
 	case "STOP":
 		r := row(root)
-		r.Price = root.TriggerPrice.String()
+		r.Type, r.Price = stopExecution(root)
 		r.PositionSide = derivePositionSide(r.Side, root.ReduceOnly)
-		r.Type = triggerOrderType(false, root.Type)
 		r.ReduceOnly = root.ReduceOnly
+		r.Conditional = true
+		r.TriggerPrice = root.TriggerPrice.String()
+		r.TriggerBy = triggerSourceFromArcum(root.TriggerPriceType)
 		out = append(out, r)
 	case "TP_SL", "POSITIONAL_TP_SL":
 		legs(root)

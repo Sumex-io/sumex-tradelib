@@ -154,6 +154,11 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 
 	// A triggered TP/SL fills as a market order without a price; the trigger price lives on the algo row.
 	mark := func(idx int, a entity.Futures_OrdersHistory) {
+		if a.Conditional {
+			out[idx].Conditional, out[idx].TriggerPrice, out[idx].TriggerBy = true, a.TriggerPrice, a.TriggerBy
+			out[idx].Price = utils.PriceOrEmpty(out[idx].Price)
+			return
+		}
 		out[idx].TpOrder = out[idx].TpOrder || a.TpOrder
 		out[idx].SlOrder = out[idx].SlOrder || a.SlOrder
 		if utils.StringToFloat(out[idx].Price) == 0 {
@@ -177,7 +182,8 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 			}
 		}
 
-		if a.UpdateTime < pageFrom || a.UpdateTime > end {
+		// a fired trigger's own order carries the fill; its algo row alone cannot tell filled from resting
+		if a.Conditional || a.UpdateTime < pageFrom || a.UpdateTime > end {
 			continue
 		}
 		standalone = append(standalone, a)
@@ -274,7 +280,7 @@ func (s *futures_ordersHistory) readAlgoHistory(ctx context.Context, m utils.Par
 	m = maps.Clone(m)
 	// A TP/SL attached to an order becomes an oco algo once that order fills.
 	var rows []futures_algoOrderHistory
-	for _, ordType := range []string{"conditional", "oco"} {
+	for _, ordType := range []string{"conditional", "oco", algoOrdTypeTrigger} {
 		m["ordType"] = ordType
 		r := &utils.Request{
 			Method:   http.MethodGet,
@@ -419,6 +425,9 @@ type futures_algoOrderHistory struct {
 	SlTriggerPx string `json:"slTriggerPx"`
 	TriggerPx   string `json:"triggerPx"`
 
+	TriggerPxType string `json:"triggerPxType"`
+	OrdPx         string `json:"ordPx"`
+
 	TdMode string `json:"tdMode"`
 	Lever  string `json:"lever"`
 	CTime  string `json:"cTime"`
@@ -493,6 +502,11 @@ func convertAlgoOrdersHistoryOKX(in []futures_algoOrderHistory) (out []entity.Fu
 			continue
 		}
 
+		if isTriggerAlgo(it.OrdType) {
+			out = append(out, convertTriggerAlgoHistory(it))
+			continue
+		}
+
 		istp := it.TpTriggerPx != "" && it.TpTriggerPx != "0" && it.TpTriggerPx != "0.0"
 		issl := it.SlTriggerPx != "" && it.SlTriggerPx != "0" && it.SlTriggerPx != "0.0"
 
@@ -552,4 +566,28 @@ func convertAlgoOrdersHistoryOKX(in []futures_algoOrderHistory) (out []entity.Fu
 	}
 
 	return out
+}
+
+func convertTriggerAlgoHistory(it futures_algoOrderHistory) entity.Futures_OrdersHistory {
+	orderType, price := triggerExecution(it.OrdPx)
+	return entity.Futures_OrdersHistory{
+		Symbol:        it.InstId,
+		OrderID:       it.AlgoId,
+		ClientOrderID: it.AlgoClOrdId,
+		PositionID:    it.AlgoId,
+		Side:          strings.ToUpper(it.Side),
+		PositionSize:  it.Sz,
+		ExecutedSize:  it.ActualSz,
+		Price:         price,
+		ExecutedPrice: it.ActualPx,
+		Leverage:      it.Lever,
+		MarginMode:    strings.ToUpper(it.TdMode),
+		Type:          orderType,
+		Status:        strings.ToUpper(it.State),
+		CreateTime:    utils.StringToInt64(it.CTime),
+		UpdateTime:    utils.StringToInt64(it.UTime),
+		Conditional:   true,
+		TriggerPrice:  it.TriggerPx,
+		TriggerBy:     triggerSourceFromOKX(it.TriggerPxType),
+	}
 }

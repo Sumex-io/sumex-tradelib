@@ -87,6 +87,7 @@ type futures_orderList struct {
 		Leverage      string `json:"leverage"`
 		Status        string `json:"status"`
 		StopPrice     string `json:"stopPrice"`
+		WorkingType   string `json:"workingType"`
 		Time          int64  `json:"time"`
 		UpdateTime    int64  `json:"updateTime"`
 

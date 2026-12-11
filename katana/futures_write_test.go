@@ -3,6 +3,7 @@ package katana
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -1407,6 +1408,46 @@ func TestAmendOrderPreservesTypeTriggerPriceAndTriggerTypeForAStopLossOrder(t *t
 	}
 	if placeBody.Signature != wantSig {
 		t.Fatalf("signature = %s, want %s (recomputed with orderType=3, orderSide=1, triggerType=1, isReduceOnly=true — the preserved classification)", placeBody.Signature, wantSig)
+	}
+}
+
+func TestAmendOrderReplacesAFiredTriggerWithALimitOrder(t *testing.T) {
+	cases := []struct{ name, wireType, status, side string }{
+		{"fired stop-loss limit", "stopLossLimit", "open", "sell"},
+		{"fired take-profit limit", "takeProfitLimit", "open", "buy"},
+		{"partly filled fired stop-loss limit", "stopLossLimit", "partiallyFilled", "sell"},
+		{"fired conditional stop-loss limit", "stopLossLimit", "open", "sell"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clientID := ""
+			if strings.Contains(tc.name, "conditional") {
+				clientID = "abc" + conditionalClientOrderIDTag
+			}
+			original := fmt.Sprintf(`[{"market":"ETH-USD","orderId":"ord-1","clientOrderId":%q,"time":1699999999000,"status":%q,"type":%q,"side":%q,"originalQuantity":"1.00000000","executedQuantity":"0.00000000","price":"2440.00000000","triggerPrice":"2450.00000000","triggerType":"last","reduceOnly":false,"selfTradePrevention":"dc"}]`,
+				clientID, tc.status, tc.wireType, tc.side)
+			var placeBody katanaSignedRequest[katanaPlaceOrderParams]
+			server := muxServer(t, map[string]http.HandlerFunc{
+				"/v1/wallets":    func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, signedWalletFixture) },
+				"GET /v1/orders": func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, original) },
+				"DELETE /v1/orders": func(w http.ResponseWriter, r *http.Request) {
+					writeJSON(t, w, `[{"orderId":"ord-1","status":"canceled"}]`)
+				},
+				"POST /v1/orders": func(w http.ResponseWriter, r *http.Request) {
+					placeBody = readSignedBody[katanaPlaceOrderParams](t, r)
+					writeJSON(t, w, `{"market":"ETH-USD","orderId":"ord-2","time":1700000003000,"status":"open","type":"limit","side":"sell","originalQuantity":"1.00000000","executedQuantity":"0.00000000","price":"2430.00000000"}`)
+				},
+			})
+			defer server.Close()
+
+			if _, err := newSigningFuturesClient(server.URL).NewAmendOrder().Symbol("ETH-USD").OrderID("ord-1").NewPrice("2430").Do(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			p := placeBody.Parameters
+			if p.Type != "limit" || p.TriggerPrice != "" || p.TriggerType != "" || p.Price != "2430.00000000" {
+				t.Fatalf("got type=%q trigger=%q/%q price=%q, want a plain limit at 2430", p.Type, p.TriggerPrice, p.TriggerType, p.Price)
+			}
+		})
 	}
 }
 

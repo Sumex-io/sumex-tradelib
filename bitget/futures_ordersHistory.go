@@ -86,7 +86,15 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 		if err != nil {
 			return res, err
 		}
-		return convertOrdersHistoryBitget(executed), nil
+		out := convertOrdersHistoryBitget(executed)
+		if s.brief {
+			return out, nil
+		}
+		end := time.Now().UnixMilli()
+		if s.endTime != nil {
+			end = *s.endTime
+		}
+		return out, s.markConditional(ctx, out, end, opts...)
 	}
 	end := time.Now().UnixMilli()
 	if s.endTime != nil {
@@ -111,7 +119,8 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 	if err != nil {
 		return res, err
 	}
-	return convertOrdersHistoryBitget(executed), nil
+	out := convertOrdersHistoryBitget(executed)
+	return out, s.markConditional(ctx, out, end, opts...)
 
 	/*
 		// ------------------------------------------------
@@ -212,6 +221,82 @@ func (s *futures_ordersHistory) Do(ctx context.Context, opts ...utils.RequestOpt
 
 		return out, nil
 	*/
+}
+
+const (
+	planHistorySpanMs   = int64(89 * 24 * time.Hour / time.Millisecond)
+	planHistoryMaxPages = 5
+)
+
+// A fired normal_plan fills as a new order (executeOrderId); only plan history tells that order came from a conditional.
+func (s *futures_ordersHistory) markConditional(ctx context.Context, out []entity.Futures_OrdersHistory, end int64, opts ...utils.RequestOption) error {
+	index := make(map[string]int, len(out))
+	for i := range out {
+		index[out[i].OrderID] = i
+	}
+	pending := len(index)
+	cursor := ""
+	for page := 0; page < planHistoryMaxPages && pending > 0; page++ {
+		m := utils.Params{
+			"productType": "USDT-FUTURES",
+			"planType":    planTypeNormal,
+			"planStatus":  "executed",
+			"startTime":   end - planHistorySpanMs,
+			"endTime":     end,
+			"limit":       ordersHistoryMaxLimit,
+		}
+		if s.symbol != nil {
+			m["symbol"] = *s.symbol
+		}
+		if cursor != "" {
+			m["idLessThan"] = cursor
+		}
+		r := &utils.Request{
+			Method:   http.MethodGet,
+			Endpoint: "/api/v2/mix/order/orders-plan-history",
+			SecType:  utils.SecTypeSigned,
+		}
+		r.SetParams(m)
+		data, _, err := s.callAPI(ctx, r, opts...)
+		if err != nil {
+			return err
+		}
+		var answ struct {
+			Result struct {
+				Orders []futures_planOrdersHistory_Response `json:"entrustedList"`
+				EndID  string                               `json:"endId"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(data, &answ); err != nil {
+			return err
+		}
+		for _, p := range answ.Result.Orders {
+			if !strings.EqualFold(p.PlanType, planTypeNormal) || p.ExecuteOrderId == "" {
+				continue
+			}
+			idx, ok := index[p.ExecuteOrderId]
+			if !ok || out[idx].Conditional {
+				continue
+			}
+			out[idx].Conditional = true
+			out[idx].TriggerPrice = p.TriggerPrice
+			out[idx].TriggerBy = triggerSourceFromBitget(p.TriggerType)
+			pending--
+		}
+		rows := answ.Result.Orders
+		if len(rows) < ordersHistoryMaxLimit {
+			break
+		}
+		next := answ.Result.EndID
+		if next == "" {
+			next = rows[len(rows)-1].OrderId
+		}
+		if next == "" || next == cursor {
+			break
+		}
+		cursor = next
+	}
+	return nil
 }
 
 // Pages past unfilled orders so a full page of executed ones still means the window holds more.
@@ -333,6 +418,7 @@ type futures_planOrdersHistory_Response struct {
 	PriceAvg       string `json:"priceAvg"`
 	BaseVolume     string `json:"baseVolume"`
 	TriggerPrice   string `json:"triggerPrice"`
+	TriggerType    string `json:"triggerType"`
 	Side           string `json:"side"`
 	PosSide        string `json:"posSide"`
 	MarginMode     string `json:"marginMode"`

@@ -183,6 +183,10 @@ func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {
 	return &futures_cancelOrder{callAPI: c.callAPI}
 }
 
+func (c *FuturesClient) NewCancelOrders() *futures_cancelOrders {
+	return &futures_cancelOrders{callAPI: c.callAPI, pause: cancelBatchPause}
+}
+
 func (c *FuturesClient) NewAmendOrder() *futures_amendOrder {
 	return &futures_amendOrder{callAPI: c.callAPI}
 }

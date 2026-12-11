@@ -301,6 +301,14 @@ func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {
 	}
 }
 
+func (c *FuturesClient) NewCancelOrders() *futures_cancelOrders {
+	return &futures_cancelOrders{
+		callAPI:       c.callAPI,
+		resolveWallet: c.resolveWallet,
+		sign:          c.signer(),
+	}
+}
+
 // NewSetLeverage is Katana's only leverage control. There is no set-leverage endpoint: leverage is
 // 1/initialMarginFraction, and the only writable input is an initialMarginFractionOverride that
 // can tighten a market's margin requirement but never loosen it below the market's own floor.

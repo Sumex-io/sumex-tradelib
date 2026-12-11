@@ -33,6 +33,9 @@ type futures_placeOrder struct {
 	slOrder        *bool
 	tpPrice        *string
 	slPrice        *string
+
+	triggerPrice *string
+	triggerBy    *string
 }
 
 func (s *futures_placeOrder) Symbol(symbol string) *futures_placeOrder {
@@ -56,7 +59,7 @@ func (s *futures_placeOrder) Price(price string) *futures_placeOrder {
 }
 
 // OrderType takes MARKET or LIMIT, or one of Orderly's limit variants IOC, FOK and POST_ONLY. A
-// trigger order is requested as TpOrder/SlOrder, never as STOP or TAKE_PROFIT.
+// trigger order is requested as TpOrder/SlOrder or TriggerPrice, never as STOP or TAKE_PROFIT.
 func (s *futures_placeOrder) OrderType(orderType entity.OrderType) *futures_placeOrder {
 	s.orderType = &orderType
 	return s
@@ -110,8 +113,10 @@ func (s *futures_placeOrder) SlPrice(slPrice string) *futures_placeOrder {
 // of a VALIDATION_ERROR path.
 var clientOrderIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,36}$`)
 
-// Do places one of three things:
+// Do places one of four things:
 //   - a regular order (POST /v1/orders);
+//   - with TriggerPrice set, a conditional order: an Orderly STOP (POST /v1/algo-orders), see
+//     placeConditional;
 //   - with TpOrder or SlOrder set, a take-profit or stop-loss on the open position
 //     (POST /v1/algo-orders, a single-leg TP_SL); with EntirePosition too, a leg of the position's
 //     POSITIONAL_TP_SL, see placePositionalTpSl;
@@ -137,6 +142,9 @@ func (s *futures_placeOrder) Do(ctx context.Context) (res []entity.PlaceOrder, e
 	isStopLoss := s.slOrder != nil && *s.slOrder
 	if isTakeProfit && isStopLoss {
 		return nil, errors.New("arcum: an order cannot be both take-profit and stop-loss")
+	}
+	if s.isConditional() && (isTakeProfit || isStopLoss || hasValue(s.tpPrice) || hasValue(s.slPrice)) {
+		return nil, errors.New("arcum: a conditional order cannot be or carry a take-profit or stop-loss")
 	}
 	wholePosition := (isTakeProfit || isStopLoss) && s.entirePosition != nil && *s.entirePosition
 	var quantity json.Number
@@ -174,6 +182,8 @@ func (s *futures_placeOrder) Do(ctx context.Context) (res []entity.PlaceOrder, e
 	path := "/v1/orders"
 	isBracket := false
 	switch {
+	case s.isConditional():
+		return s.placeConditional(ctx, body, side, quantity)
 	case wholePosition:
 		leg, err := s.triggerLeg(side, isTakeProfit)
 		if err != nil {

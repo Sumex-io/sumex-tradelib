@@ -277,7 +277,7 @@ func (s *futures_amendOrder) amendAlgo(ctx context.Context, symbol, orderID stri
 	}
 
 	body := map[string]interface{}{}
-	switch algoType := strings.ToUpper(root.AlgoType); algoType {
+	switch algoType := algoKind(root); algoType {
 	case "BRACKET":
 		if root.IsTriggered {
 			return nil, fmt.Errorf("arcum: the entry of bracket %s has already been placed; amend its take-profit or stop-loss instead", orderID)
@@ -291,8 +291,16 @@ func (s *futures_amendOrder) amendAlgo(ctx context.Context, symbol, orderID stri
 			}
 		}
 	case "STOP":
+		priceField := "trigger_price"
+		if root.IsTriggered {
+			// A fired stop rests in the book as this algo order, so its row shows the limit price
+			if orderType, _ := stopExecution(root); orderType == "MARKET" && hasValue(s.newPrice) {
+				return nil, errors.New("arcum: a MARKET order has no price to amend")
+			}
+			priceField = "price"
+		}
 		if hasValue(s.newPrice) {
-			if body["trigger_price"], err = wireNumber(*s.newPrice, "trigger price"); err != nil {
+			if body[priceField], err = wireNumber(*s.newPrice, "price"); err != nil {
 				return nil, err
 			}
 		}

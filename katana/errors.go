@@ -1,6 +1,7 @@
 package katana
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 
@@ -53,4 +54,23 @@ func describe(text string) utils.ErrorReply {
 		}
 	}
 	return utils.BadRequest(text)
+}
+
+var rejectionMarkers = map[string]string{
+	"MAXIMUM_ORDERS_EXCEEDED": utils.ConditionalOrdersLimit,
+}
+
+func markRejection(err error) error {
+	if err == nil {
+		return nil
+	}
+	venue, ok := ParseError(err.Error())
+	if !ok {
+		return err
+	}
+	marker, known := rejectionMarkers[venue.Code]
+	if !known {
+		return err
+	}
+	return errors.New(marker + ": " + firstNonEmpty(venue.Message, venue.Code))
 }

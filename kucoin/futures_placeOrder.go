@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -35,6 +36,19 @@ type futures_placeOrder struct {
 	tpPrice        *string
 	slPrice        *string
 	entirePosition *bool
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
@@ -129,6 +143,11 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 	if isTP && isSL {
 		return res, errors.New("kucoin futures_placeOrder: TpOrder and SlOrder cannot both be true")
+	}
+
+	conditional := s.triggerPrice != nil && strings.TrimSpace(*s.triggerPrice) != ""
+	if conditional && (isTP || isSL || s.tpPrice != nil || s.slPrice != nil) {
+		return res, errors.New("kucoin futures_placeOrder: a conditional order cannot carry TP/SL")
 	}
 
 	if isTP || isSL {
@@ -279,6 +298,12 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		m["reduceOnly"] = true
 	}
 
+	if conditional {
+		if err := s.applyConditional(ctx, m, opts...); err != nil {
+			return res, err
+		}
+	}
+
 	// st-orders legs are named by trigger direction: a short takes profit below and stops out above.
 	if s.tpPrice != nil || s.slPrice != nil {
 		r.Endpoint = "/api/v1/st-orders"
@@ -299,6 +324,9 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
+		if conditional {
+			err = markRejection(err)
+		}
 		return res, err
 	}
 	var answ struct {
@@ -310,7 +338,7 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return res, err
 	}
 
-	if s.orderType != nil && *s.orderType == entity.OrderTypeMarket {
+	if !conditional && s.orderType != nil && *s.orderType == entity.OrderTypeMarket {
 		if err := s.confirmMarketFill(ctx, answ.Result.OrderId, opts...); err != nil {
 			return res, err
 		}
@@ -351,4 +379,77 @@ func (s *futures_placeOrder) rejectCrossedTrigger(ctx context.Context, firesAbov
 	}
 	kind := map[bool]string{true: "TP", false: "SL"}[isTP]
 	return fmt.Errorf("kucoin futures_placeOrder: %s trigger %s is already crossed by the market (%s) and would close the open position at once; to arm it on a limit fill, send it as tpPrice/slPrice of that limit order", kind, *s.price, answ.Data.Price)
+}
+
+func (s *futures_placeOrder) applyConditional(ctx context.Context, m utils.Params, opts ...utils.RequestOption) error {
+	if s.symbol == nil {
+		return errors.New("kucoin futures_placeOrder: symbol is required for a conditional order")
+	}
+	source, err := utils.ParseTriggerSource(derefString(s.triggerBy))
+	if err != nil {
+		return fmt.Errorf("kucoin futures_placeOrder: %w", err)
+	}
+	trigger := strings.TrimSpace(*s.triggerPrice)
+
+	market := s.orderType != nil && *s.orderType == entity.OrderTypeMarket
+	if !market && (s.price == nil || utils.PriceOrEmpty(*s.price) == "") {
+		return errors.New("kucoin futures_placeOrder: a limit conditional order needs a price")
+	}
+
+	current, err := s.currentPrice(ctx, source, opts...)
+	if err != nil {
+		return err
+	}
+	direction, err := utils.DeriveTriggerDirection(trigger, current)
+	if err != nil {
+		return err
+	}
+
+	m["stop"] = kucoinStopDirection[direction]
+	m["stopPrice"] = trigger
+	m["stopPriceType"] = kucoinStopPriceType[source]
+	base, _ := m["clientOid"].(string)
+	if base == "" {
+		return errors.New("kucoin futures_placeOrder: clientOrderID is required for a conditional order")
+	}
+	m["clientOid"] = conditionalClientOid(base)
+	return nil
+}
+
+func (s *futures_placeOrder) currentPrice(ctx context.Context, source utils.TriggerSource, opts ...utils.RequestOption) (string, error) {
+	r := &utils.Request{Method: http.MethodGet, SecType: utils.SecTypeNone}
+	if source == utils.TriggerSourceLast {
+		r.Endpoint = "/api/v1/ticker"
+		r.SetParams(utils.Params{"symbol": *s.symbol})
+	} else {
+		r.Endpoint = "/api/v1/mark-price/" + url.PathEscape(*s.symbol) + "/current"
+	}
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return "", err
+	}
+	var answ struct {
+		Data struct {
+			Price      utils.NumString `json:"price"`
+			Value      utils.NumString `json:"value"`
+			IndexPrice utils.NumString `json:"indexPrice"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return "", err
+	}
+	switch source {
+	case utils.TriggerSourceLast:
+		return answ.Data.Price.String(), nil
+	case utils.TriggerSourceIndex:
+		return answ.Data.IndexPrice.String(), nil
+	}
+	return answ.Data.Value.String(), nil
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
