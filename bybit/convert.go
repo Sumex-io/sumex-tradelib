@@ -303,18 +303,18 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 		return out
 	}
 	for _, item := range in {
-		price := item.Price
-		if price == "" || price == "0" {
-			price = item.TriggerPrice
-		}
+		kind := classifyStopOrder(item.StopOrderType, item.OrderStatus)
+		istp := kind == stopKindTakeProfit
+		issl := kind == stopKindStopLoss
+		conditional := kind == stopKindConditional
 
-		istp := false
-		issl := false
-		if item.StopOrderType != "" && (strings.ToLower(item.StopOrderType) == "stoploss" || strings.ToLower(item.StopOrderType) == "partialstoploss") {
-			issl = true
-		}
-		if item.StopOrderType != "" && (strings.ToLower(item.StopOrderType) == "takeprofit" || strings.ToLower(item.StopOrderType) == "partialtakeprofit") {
-			istp = true
+		price := item.Price
+		triggerPrice, triggerBy := "", ""
+		if conditional {
+			price = utils.PriceOrEmpty(price)
+			triggerPrice, triggerBy = item.TriggerPrice, triggerSourceFromBybit(item.TriggerBy)
+		} else if price == "" || price == "0" {
+			price = item.TriggerPrice
 		}
 
 		closing := item.ReduceOnly || item.CloseOnTrigger || istp || issl
@@ -356,6 +356,10 @@ func (c *futures_converts) convertOrderList(in []futures_orderList) (out []entit
 
 			TakeProfitPrice: attachedTp,
 			StopLossPrice:   attachedSl,
+
+			Conditional:  conditional,
+			TriggerPrice: triggerPrice,
+			TriggerBy:    triggerBy,
 		})
 	}
 	return out
@@ -442,22 +446,20 @@ func (c *futures_converts) convertOrdersHistory(in futures_ordersHistory_Respons
 			positionSide = "SHORT"
 		}
 
-		price := item.Price
-		if price == "" || price == "0" {
-			price = item.TriggerPrice
-		}
-
-		stopOrderType := strings.ToLower(item.StopOrderType)
+		kind := stopOrderKind(item.StopOrderType)
 		createType := strings.ToLower(item.CreateType)
 
-		istp := false
-		issl := false
+		istp := kind == stopKindTakeProfit
+		issl := kind == stopKindStopLoss
+		conditional := kind == stopKindConditional
 
-		switch stopOrderType {
-		case "takeprofit", "partialtakeprofit":
-			istp = true
-		case "stoploss", "partialstoploss":
-			issl = true
+		price := item.Price
+		triggerPrice, triggerBy := "", ""
+		if conditional {
+			price = utils.PriceOrEmpty(price)
+			triggerPrice, triggerBy = item.TriggerPrice, triggerSourceFromBybit(item.TriggerBy)
+		} else if price == "" || price == "0" {
+			price = item.TriggerPrice
 		}
 
 		if !istp && !issl {
@@ -492,6 +494,9 @@ func (c *futures_converts) convertOrdersHistory(in futures_ordersHistory_Respons
 			SlOrder:       issl,
 			ReduceOnly:    reduceOnly,
 			// Cursor:      in.NextPageCursor,
+			Conditional:  conditional,
+			TriggerPrice: triggerPrice,
+			TriggerBy:    triggerBy,
 		})
 	}
 
@@ -540,4 +545,61 @@ func futuresPricePrecision(tickSize, priceScale string) string {
 		return utils.GetPrecisionFromStr(utils.FloatToStringAll(tick))
 	}
 	return priceScale
+}
+
+type stopKind int
+
+const (
+	stopKindRegular stopKind = iota
+	stopKindTakeProfit
+	stopKindStopLoss
+	stopKindConditional
+	stopKindOther
+)
+
+var stopOrderKinds = map[string]stopKind{
+	"":                       stopKindRegular,
+	"unknown":                stopKindRegular,
+	"stop":                   stopKindConditional,
+	"takeprofit":             stopKindTakeProfit,
+	"partialtakeprofit":      stopKindTakeProfit,
+	"stoploss":               stopKindStopLoss,
+	"partialstoploss":        stopKindStopLoss,
+	"trailingstop":           stopKindOther,
+	"tpslorder":              stopKindOther,
+	"ocoorder":               stopKindOther,
+	"mmrateclose":            stopKindOther,
+	"bidirectionaltpslorder": stopKindOther,
+}
+
+func stopOrderKind(stopOrderType string) stopKind {
+	if kind, known := stopOrderKinds[strings.ToLower(stopOrderType)]; known {
+		return kind
+	}
+	return stopKindOther
+}
+
+func classifyStopOrder(stopOrderType, orderStatus string) stopKind {
+	kind := stopOrderKind(stopOrderType)
+	if kind == stopKindConditional && !untriggeredStatuses[strings.ToLower(orderStatus)] {
+		return stopKindRegular
+	}
+	return kind
+}
+
+var untriggeredStatuses = map[string]bool{"untriggered": true, "triggered": true}
+
+var bybitTriggerBy = map[utils.TriggerSource]string{
+	utils.TriggerSourceLast:  "LastPrice",
+	utils.TriggerSourceMark:  "MarkPrice",
+	utils.TriggerSourceIndex: "IndexPrice",
+}
+
+func triggerSourceFromBybit(v string) string {
+	for source, name := range bybitTriggerBy {
+		if strings.EqualFold(name, v) {
+			return string(source)
+		}
+	}
+	return ""
 }

@@ -440,3 +440,25 @@ func gateioPositionMargin(item futures_Position) string {
 	}
 	return item.Initial_margin
 }
+
+// Gate's TP/SL carries an order_type or closes the whole position; a bare trigger order does neither
+func isConditionalPriceOrder(orderType string, closesPosition bool, autoSize string) bool {
+	return strings.TrimSpace(orderType) == "" && !closesPosition && strings.TrimSpace(autoSize) == ""
+}
+
+func conditionalExecution(price string) (limitPrice, orderType string) {
+	limitPrice = utils.PriceOrEmpty(price)
+	if limitPrice == "" {
+		return "", string(entity.OrderTypeMarket)
+	}
+	return limitPrice, string(entity.OrderTypeLimit)
+}
+
+func triggerSourceFromGateio(priceType int) string {
+	for source, code := range gateioPriceTypes {
+		if code == priceType {
+			return string(source)
+		}
+	}
+	return ""
+}

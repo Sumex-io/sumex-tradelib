@@ -160,6 +160,10 @@ func (s *futures_amendOrder) buildAmendReplacement(symbol, orderID string, origi
 	}
 
 	isTakeProfit, isStopLoss := classifyTriggerOrder(original.Type)
+	if isTriggeredOnBook(original) {
+		// A fired trigger keeps its stop type but rests as a limit; re-placed as a stop it would wait for the trigger again
+		isTakeProfit, isStopLoss = false, false
+	}
 	typeCode, err := resolveOrderType(orderTypeNameToPlaceOrderInput, isTakeProfit, isStopLoss)
 	if err != nil {
 		return resolvedOrder{}, err
@@ -252,6 +256,14 @@ func (s *futures_amendOrder) replacementQuantity(orderID string, original katana
 		return "", fmt.Errorf("katana: amendOrder: order %s has no open quantity left to keep, pass newSize", orderID)
 	}
 	return formatDecimal8(rest), nil
+}
+
+func isTriggeredOnBook(o katanaOrder) bool {
+	switch strings.ToLower(strings.TrimSpace(o.Status)) {
+	case "open", "partiallyfilled":
+		return true
+	}
+	return false
 }
 
 const amendSuffixLen = 8

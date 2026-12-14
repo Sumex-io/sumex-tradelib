@@ -33,6 +33,19 @@ type futures_placeOrder struct {
 	tpPrice        *string
 	slPrice        *string
 	entirePosition *bool
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
@@ -124,6 +137,13 @@ func (s *futures_placeOrder) weexPositionSide() string {
 func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
 	if s.tpOrder != nil && *s.tpOrder && s.slOrder != nil && *s.slOrder {
 		return res, errors.New("TpOrder and SlOrder cannot both be true")
+	}
+
+	if s.triggerPrice != nil && strings.TrimSpace(*s.triggerPrice) != "" {
+		if s.tpOrder != nil && *s.tpOrder || s.slOrder != nil && *s.slOrder || s.tpPrice != nil || s.slPrice != nil {
+			return res, errors.New("weex futures_placeOrder: a conditional order cannot carry TP/SL")
+		}
+		return s.doConditionalOrder(ctx, opts...)
 	}
 
 	if s.tpOrder != nil && *s.tpOrder || s.slOrder != nil && *s.slOrder {

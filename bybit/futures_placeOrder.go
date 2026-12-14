@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -33,6 +34,19 @@ type futures_placeOrder struct {
 	slPrice *string
 
 	entirePosition *bool
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -271,9 +285,18 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		}
 	}
 
+	if s.triggerPrice != nil && strings.TrimSpace(*s.triggerPrice) != "" {
+		if err := s.applyConditional(ctx, m, opts...); err != nil {
+			return res, err
+		}
+	}
+
 	r.SetFormParams(m)
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
+		if s.triggerPrice != nil {
+			err = markRejection(err)
+		}
 		return res, err
 	}
 
@@ -292,4 +315,82 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 type futures_placeOrder_Response struct {
 	OrderId     string `json:"orderId"`
 	OrderLinkId string `json:"orderLinkId"`
+}
+
+func (s *futures_placeOrder) applyConditional(ctx context.Context, m utils.Params, opts ...utils.RequestOption) error {
+	if s.symbol == nil {
+		return errors.New("bybit futures_placeOrder: symbol is required for a conditional order")
+	}
+	source, err := utils.ParseTriggerSource(derefString(s.triggerBy))
+	if err != nil {
+		return fmt.Errorf("bybit futures_placeOrder: %w", err)
+	}
+	trigger := strings.TrimSpace(*s.triggerPrice)
+
+	if s.orderType != nil && *s.orderType == entity.OrderTypeMarket {
+		delete(m, "price")
+	} else if s.price == nil || utils.PriceOrEmpty(*s.price) == "" {
+		return errors.New("bybit futures_placeOrder: a limit conditional order needs a price")
+	}
+
+	current, err := s.currentPrice(ctx, source, opts...)
+	if err != nil {
+		return err
+	}
+	direction, err := utils.DeriveTriggerDirection(trigger, current)
+	if err != nil {
+		return err
+	}
+
+	m["triggerPrice"] = trigger
+	m["triggerDirection"] = int(direction)
+	m["triggerBy"] = bybitTriggerBy[source]
+	return nil
+}
+
+func (s *futures_placeOrder) currentPrice(ctx context.Context, source utils.TriggerSource, opts ...utils.RequestOption) (string, error) {
+	category := "linear"
+	if s.category != nil {
+		category = *s.category
+	}
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: "/v5/market/tickers",
+		SecType:  utils.SecTypeNone,
+	}
+	r.SetParams(utils.Params{"category": category, "symbol": *s.symbol})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return "", err
+	}
+	var answ struct {
+		Result struct {
+			List []struct {
+				LastPrice  string `json:"lastPrice"`
+				MarkPrice  string `json:"markPrice"`
+				IndexPrice string `json:"indexPrice"`
+			} `json:"list"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return "", err
+	}
+	if len(answ.Result.List) == 0 {
+		return "", fmt.Errorf("bybit futures_placeOrder: no ticker for %s", *s.symbol)
+	}
+	t := answ.Result.List[0]
+	switch source {
+	case utils.TriggerSourceLast:
+		return t.LastPrice, nil
+	case utils.TriggerSourceIndex:
+		return t.IndexPrice, nil
+	}
+	return t.MarkPrice, nil
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

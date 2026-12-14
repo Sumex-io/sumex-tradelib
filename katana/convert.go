@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
+	"github.com/Sumex-io/sumex-tradelib/utils"
 )
 
 // This file is the anti-corruption layer between Katana Perps' wire format and the shapes the rest
@@ -573,10 +574,25 @@ type orderDerivedFields struct {
 	price        string
 	isTakeProfit bool
 	isStopLoss   bool
+	orderType    string
+	conditional  bool
+	triggerPrice string
+	triggerBy    string
 }
 
 func deriveOrderFields(o katanaOrder) orderDerivedFields {
 	side := strings.ToUpper(strings.TrimSpace(o.Side))
+	if isConditionalOrder(o) {
+		return orderDerivedFields{
+			side:         side,
+			positionSide: derivePositionSide(side, o.ReduceOnly, false, false),
+			price:        utils.PriceOrEmpty(o.Price),
+			orderType:    conditionalExecutionType(o.Type),
+			conditional:  true,
+			triggerPrice: strings.TrimSpace(o.TriggerPrice),
+			triggerBy:    triggerSourceFromKatana(o.TriggerType),
+		}
+	}
 	isTakeProfit, isStopLoss := classifyTriggerOrder(o.Type)
 	return orderDerivedFields{
 		side:         side,
@@ -584,6 +600,7 @@ func deriveOrderFields(o katanaOrder) orderDerivedFields {
 		price:        resolveOrderPrice(o),
 		isTakeProfit: isTakeProfit,
 		isStopLoss:   isStopLoss,
+		orderType:    normalizeOrderType(o.Type),
 	}
 }
 
@@ -633,6 +650,14 @@ func normalizeOrderType(wireType string) string {
 // is still read here, by deriveOrderFields, to invert positionSide for a closing order.
 func toOrder(o katanaOrder) entity.Futures_OrdersList {
 	d := deriveOrderFields(o)
+	status := strings.ToUpper(strings.TrimSpace(o.Status))
+	if d.conditional {
+		if strings.EqualFold(strings.TrimSpace(o.Status), "active") {
+			status = "UNTRIGGERED"
+		} else {
+			d.conditional, d.triggerPrice, d.triggerBy = false, "", ""
+		}
+	}
 
 	return entity.Futures_OrdersList{
 		Symbol:        o.Market,
@@ -645,13 +670,17 @@ func toOrder(o katanaOrder) entity.Futures_OrdersList {
 		ExecutedSize:  o.ExecutedQuantity,
 		Price:         d.price,
 		Leverage:      "",
-		Type:          normalizeOrderType(o.Type),
-		Status:        strings.ToUpper(strings.TrimSpace(o.Status)),
+		Type:          d.orderType,
+		Status:        status,
 		CreateTime:    o.Time,
 		UpdateTime:    o.Time,
 		MarginMode:    "CROSS",
 		TpOrder:       d.isTakeProfit,
 		SlOrder:       d.isStopLoss,
+		ReduceOnly:    d.conditional && o.ReduceOnly,
+		Conditional:   d.conditional,
+		TriggerPrice:  d.triggerPrice,
+		TriggerBy:     d.triggerBy,
 	}
 }
 
@@ -677,7 +706,7 @@ func toOrderHistory(o katanaOrder) entity.Futures_OrdersHistory {
 		Fee:            "",
 		FeeAsset:       "",
 		Leverage:       "",
-		Type:           normalizeOrderType(o.Type),
+		Type:           d.orderType,
 		Status:         strings.ToUpper(strings.TrimSpace(o.Status)),
 		HedgeMode:      false,
 		MarginMode:     "CROSS",
@@ -685,6 +714,10 @@ func toOrderHistory(o katanaOrder) entity.Futures_OrdersHistory {
 		UpdateTime:     o.Time,
 		TpOrder:        d.isTakeProfit,
 		SlOrder:        d.isStopLoss,
+		ReduceOnly:     d.conditional && o.ReduceOnly,
+		Conditional:    d.conditional,
+		TriggerPrice:   d.triggerPrice,
+		TriggerBy:      d.triggerBy,
 	}
 }
 

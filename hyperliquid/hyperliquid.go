@@ -209,6 +209,10 @@ func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {
 	return &futures_cancelOrder{callAPI: c.callAPI}
 }
 
+func (c *FuturesClient) NewCancelOrders() *futures_cancelOrders {
+	return &futures_cancelOrders{callAPI: c.callAPI}
+}
+
 func (c *FuturesClient) NewGetOrderList() *futures_getOrderList {
 	return &futures_getOrderList{
 		callAPI: c.callAPI,

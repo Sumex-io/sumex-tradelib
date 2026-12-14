@@ -286,6 +286,12 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 		reduceOnly := item.ReduceOnly || item.CloseOrder || item.TpOrder || item.SlOrder
 		positionSide := kucoinPositionSide(item.PositionSide, item.Side, reduceOnly)
 
+		price, status, triggerPrice, triggerBy := item.Price, strings.ToUpper(item.Status), "", ""
+		if item.Conditional {
+			price, status = utils.PriceOrEmpty(item.Price), "UNTRIGGERED"
+			triggerPrice, triggerBy = item.StopPrice, triggerSourceFromKucoin(item.StopPriceType)
+		}
+
 		res = append(res, entity.Futures_OrdersList{
 			Symbol:        item.Symbol,
 			OrderID:       item.ID,
@@ -294,17 +300,20 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			Side:          strings.ToUpper(item.Side),
 			PositionSize:  utils.FloatToStringAll(item.Size),
 			ExecutedSize:  utils.FloatToStringAll(item.FilledSize),
-			Price:         item.Price,
+			Price:         price,
 			Type:          strings.ToUpper(item.Type),
 			MarginMode:    strings.ToUpper(item.MarginMode),
 			Leverage:      item.Leverage,
-			Status:        strings.ToUpper(item.Status),
+			Status:        status,
 			CreateTime:    item.CreatedAt,
 			UpdateTime:    item.UpdatedAt,
 			TpOrder:       item.TpOrder,
 			SlOrder:       item.SlOrder,
 			ReduceOnly:    reduceOnly,
 			TpSlHidden:    hasHiddenTpSl(item),
+			Conditional:   item.Conditional,
+			TriggerPrice:  triggerPrice,
+			TriggerBy:     triggerBy,
 		})
 	}
 	return res
@@ -313,6 +322,99 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 // hasHiddenTpSl: an order placed through st-orders keeps stopPriceType with no stop of its own; its TP/SL prices are not returned.
 func hasHiddenTpSl(o futures_orderList) bool {
 	return o.Stop == "" && o.StopPriceType != "" && !o.TpOrder && !o.SlOrder && !o.CloseOrder
+}
+
+func stopOrderToList(so futures_stopOrder) futures_orderList {
+	kind := classifyStop(so.Side, so.Stop, so.ClientOid, so.ReduceOnly, so.CloseOrder)
+	price := so.StopPrice
+	if kind == stopKindConditional {
+		price = so.Price
+	}
+	return futures_orderList{
+		Symbol:        so.Symbol,
+		ID:            so.ID,
+		ClientOid:     so.ClientOid,
+		OpType:        so.OpType,
+		Type:          so.Type,
+		Side:          so.Side,
+		PositionSide:  so.PositionSide,
+		Price:         price,
+		StopPrice:     so.StopPrice,
+		Stop:          so.Stop,
+		StopPriceType: so.StopPriceType,
+		Size:          so.Size,
+		FilledSize:    so.FilledSize,
+		TradeType:     so.TradeType,
+		MarginMode:    so.MarginMode,
+		Leverage:      so.Leverage,
+		Status:        so.Status,
+		CreatedAt:     so.CreatedAt,
+		UpdatedAt:     so.UpdatedAt,
+		ReduceOnly:    so.ReduceOnly,
+		CloseOrder:    so.CloseOrder,
+		TpOrder:       kind == stopKindTakeProfit,
+		SlOrder:       kind == stopKindStopLoss,
+		Conditional:   kind == stopKindConditional,
+	}
+}
+
+type stopKind int
+
+const (
+	stopKindRegular stopKind = iota
+	stopKindTakeProfit
+	stopKindStopLoss
+	stopKindConditional
+)
+
+// KuCoin drops remark on stop orders but keeps clientOid, so ours carry this suffix there.
+const conditionalClientOidTag = "-cnd"
+
+const maxClientOidLen = 40
+
+func conditionalClientOid(base string) string {
+	if room := maxClientOidLen - len(conditionalClientOidTag); len(base) > room {
+		base = base[:room]
+	}
+	return base + conditionalClientOidTag
+}
+
+// TP/SL from this library are always reduce-only, so a stop that may open a position is a conditional order.
+func classifyStop(side, stop, clientOid string, reduceOnly, closeOrder bool) stopKind {
+	if strings.TrimSpace(stop) == "" {
+		return stopKindRegular
+	}
+	if strings.HasSuffix(clientOid, conditionalClientOidTag) || !reduceOnly && !closeOrder {
+		return stopKindConditional
+	}
+	isTP, isSL := kucoinStopFlags(side, stop)
+	switch {
+	case isTP:
+		return stopKindTakeProfit
+	case isSL:
+		return stopKindStopLoss
+	}
+	return stopKindRegular
+}
+
+var kucoinStopPriceType = map[utils.TriggerSource]string{
+	utils.TriggerSourceLast:  "TP",
+	utils.TriggerSourceMark:  "MP",
+	utils.TriggerSourceIndex: "IP",
+}
+
+var kucoinStopDirection = map[utils.TriggerDirection]string{
+	utils.TriggerRise: "up",
+	utils.TriggerFall: "down",
+}
+
+func triggerSourceFromKucoin(v string) string {
+	for source, name := range kucoinStopPriceType {
+		if strings.EqualFold(name, v) {
+			return string(source)
+		}
+	}
+	return ""
 }
 
 // KuCoin clamps an unreachable long liquidation to the minimum price; 0 is how every venue says "none".
@@ -438,7 +540,8 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			continue
 		}
 
-		isTP, isSL := kucoinStopFlags(item.Side, item.Stop)
+		kind := classifyStop(item.Side, item.Stop, item.ClientOid, item.ReduceOnly, item.CloseOrder)
+		isTP, isSL, conditional := kind == stopKindTakeProfit, kind == stopKindStopLoss, kind == stopKindConditional
 		reduceOnly := item.ReduceOnly || item.CloseOrder || isTP || isSL
 
 		positionSide := kucoinPositionSide(item.PositionSide, item.Side, reduceOnly)
@@ -457,8 +560,11 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			execPrice = item.Price
 		}
 
-		price := item.Price
-		if (price == "" || price == "0") && item.StopPrice != "" && item.StopPrice != "0" {
+		price, triggerPrice, triggerBy := item.Price, "", ""
+		if conditional {
+			price = utils.PriceOrEmpty(item.Price)
+			triggerPrice, triggerBy = item.StopPrice, triggerSourceFromKucoin(item.StopPriceType)
+		} else if (price == "" || price == "0") && item.StopPrice != "" && item.StopPrice != "0" {
 			price = item.StopPrice
 		}
 
@@ -491,6 +597,9 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			TpOrder:       isTP,
 			SlOrder:       isSL,
 			ReduceOnly:    reduceOnly,
+			Conditional:   conditional,
+			TriggerPrice:  triggerPrice,
+			TriggerBy:     triggerBy,
 		})
 	}
 

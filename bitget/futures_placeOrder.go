@@ -29,6 +29,9 @@ type futures_placeOrder struct {
 	reduce  *bool
 	tpOrder *bool
 	slOrder *bool
+
+	triggerPrice *string
+	triggerBy    *string
 }
 
 func (s *futures_placeOrder) Reduce(reduce bool) *futures_placeOrder {
@@ -107,6 +110,13 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	// минимальная валидация: нельзя одновременно TP и SL
 	if isTP && isSL {
 		return res, errors.New("bitget futures_placeOrder: TpOrder and SlOrder cannot both be true")
+	}
+
+	if s.isConditional() {
+		if isTP || isSL {
+			return res, errors.New("bitget futures_placeOrder: a conditional order cannot be a TP/SL order")
+		}
+		return s.placeConditional(ctx, opts...)
 	}
 
 	if isTP || isSL {

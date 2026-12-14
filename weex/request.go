@@ -169,6 +169,10 @@ func createFullURL(r *utils.Request) error {
 }
 
 func createBody(r *utils.Request) error {
+	if len(r.Form) == 0 && r.BodyString != "" {
+		r.Body = bytes.NewBufferString(r.BodyString)
+		return nil
+	}
 	body := &bytes.Buffer{}
 
 	j, err := json.Marshal(r.Form)

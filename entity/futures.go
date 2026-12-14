@@ -98,6 +98,10 @@ type Futures_OrdersHistory struct {
 	TpOrder    bool  `json:"tpOrder" bson:"tpOrder"`
 	SlOrder    bool  `json:"slOrder" bson:"slOrder"`
 	ReduceOnly bool  `json:"reduceOnly,omitempty" bson:"reduceOnly,omitempty"`
+
+	Conditional  bool   `json:"conditional,omitempty" bson:"conditional,omitempty"`
+	TriggerPrice string `json:"triggerPrice,omitempty" bson:"triggerPrice,omitempty"`
+	TriggerBy    string `json:"triggerBy,omitempty" bson:"triggerBy,omitempty"`
 }
 
 type Futures_ExecutionsHistory struct {
@@ -183,6 +187,10 @@ type Futures_OrdersList struct {
 	ParentOrderID   string `json:"parentOrderId,omitempty" bson:"parentOrderId,omitempty"`
 	// TpSlHidden: the order carries an attached TP/SL whose prices the venue does not report.
 	TpSlHidden bool `json:"tpSlHidden,omitempty" bson:"tpSlHidden,omitempty"`
+
+	Conditional  bool   `json:"conditional,omitempty" bson:"conditional,omitempty"`
+	TriggerPrice string `json:"triggerPrice,omitempty" bson:"triggerPrice,omitempty"`
+	TriggerBy    string `json:"triggerBy,omitempty" bson:"triggerBy,omitempty"`
 }
 
 type Futures_FundingHistory struct {
@@ -193,4 +201,10 @@ type Futures_FundingHistory struct {
 	PositionQty  string `json:"positionQty,omitempty" bson:"positionQty,omitempty"`
 	FundingRate  string `json:"fundingRate,omitempty" bson:"fundingRate,omitempty"`
 	Time         int64  `json:"time" bson:"time"`
+}
+
+// CancelledOrder is one order of a batch cancel; Error is empty when the venue cancelled it.
+type CancelledOrder struct {
+	OrderID string `json:"orderId" bson:"orderId"`
+	Error   string `json:"error,omitempty" bson:"error,omitempty"`
 }

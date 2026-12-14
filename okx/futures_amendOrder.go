@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 
@@ -15,8 +16,9 @@ import (
 // ==============AmendOrder=================
 
 type futures_amendOrder struct {
-	callAPI func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
-	convert futures_converts
+	callAPI  func(ctx context.Context, r *utils.Request, opts ...utils.RequestOption) (data []byte, header *http.Header, err error)
+	convert  futures_converts
+	brokerID string
 
 	symbol   *string
 	orderID  *string
@@ -107,6 +109,9 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	r.SetFormParams(m)
 
 	data, _, err := s.callAPI(ctx, r, opts...)
+	if amendUnavailable(err) {
+		return s.reissue(ctx, opts...)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -128,6 +133,87 @@ func (s *futures_amendOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return res, errors.New(answ.Result[0].SMsg)
 	}
 	return s.convert.convertPlaceOrder(answ.Result), nil
+}
+
+// OKX answers it for an order a fired trigger placed: such an order cannot be amended
+const amendUnavailableCode = "51506"
+
+func amendUnavailable(err error) bool {
+	var apiErr *aPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	obj, ok := utils.JSONBody(string(apiErr.Response))
+	return ok && parse(obj).sCode == amendUnavailableCode
+}
+
+// reissue replaces an order OKX will not amend with a new limit order, as the BingX connector amends.
+func (s *futures_amendOrder) reissue(ctx context.Context, opts ...utils.RequestOption) ([]entity.PlaceOrder, error) {
+	instID, ordID := amendTrimmed(s.symbol), amendTrimmed(s.orderID)
+	o, err := s.pendingOrder(ctx, instID, ordID, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if o.OrdType != "limit" {
+		return nil, fmt.Errorf("okx amendOrder: order %s is a %s order and cannot be amended", ordID, o.OrdType)
+	}
+	if len(o.AttachAlgoOrds) > 0 {
+		return nil, fmt.Errorf("okx amendOrder: order %s cannot be amended and carries a TP/SL that a replacement would drop", ordID)
+	}
+	size := amendTrimmed(s.newSize)
+	if size == "" {
+		if size, err = openQty(o.Sz, o.AccFillSz); err != nil {
+			return nil, fmt.Errorf("okx amendOrder: order %s: %w", ordID, err)
+		}
+	}
+	price := amendTrimmed(s.newPrice)
+	if price == "" {
+		price = o.Px
+	}
+
+	place := &futures_placeOrder{callAPI: s.callAPI, brokerID: s.brokerID}
+	place.Symbol(instID).Side(entity.SideType(strings.ToUpper(o.Side))).Size(size).Price(price).OrderType(entity.OrderTypeLimit)
+	switch o.TdMode {
+	case "cross":
+		place.MarginMode(entity.MarginModeTypeCross)
+	case "isolated":
+		place.MarginMode(entity.MarginModeTypeIsolated)
+	default:
+		return nil, fmt.Errorf("okx amendOrder: order %s has margin mode %q", ordID, o.TdMode)
+	}
+	if ps := strings.ToLower(strings.TrimSpace(o.PosSide)); ps != "" && ps != "net" {
+		place.PositionSide(entity.PositionSideType(strings.ToUpper(ps)))
+	}
+	if o.ReduceOnly == "true" {
+		place.Reduce(true)
+	}
+
+	if _, err := (&futures_cancelOrder{callAPI: s.callAPI}).Symbol(instID).OrderID(ordID).Do(ctx, opts...); err != nil {
+		return nil, fmt.Errorf("okx amendOrder: order %s cannot be amended and could not be cancelled: %w", ordID, err)
+	}
+	res, err := place.Do(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("okx amendOrder: order %s was cancelled but its replacement failed: %w", ordID, err)
+	}
+	return res, nil
+}
+
+func openQty(total, filled string) (string, error) {
+	t, ok := new(big.Rat).SetString(strings.TrimSpace(total))
+	if !ok {
+		return "", fmt.Errorf("unreadable sz %q", total)
+	}
+	f := new(big.Rat)
+	if strings.TrimSpace(filled) != "" {
+		if _, ok := f.SetString(strings.TrimSpace(filled)); !ok {
+			return "", fmt.Errorf("unreadable accFillSz %q", filled)
+		}
+	}
+	left := new(big.Rat).Sub(t, f)
+	if left.Sign() <= 0 {
+		return "", fmt.Errorf("nothing left open (sz %s, accFillSz %s)", total, filled)
+	}
+	return strings.TrimRight(strings.TrimRight(left.FloatString(16), "0"), "."), nil
 }
 
 // doAttached amends the TP/SL attached to a pending order: OKX takes it on amend-order, keyed by attachAlgoId.
@@ -195,11 +281,11 @@ func (s *futures_amendOrder) pendingOrder(ctx context.Context, instID, ordID str
 		return futures_orderList{}, err
 	}
 	if len(answ.Result) == 0 {
-		return futures_orderList{}, fmt.Errorf("okx amendOrder(attached TP/SL): order %s not found", ordID)
+		return futures_orderList{}, fmt.Errorf("okx amendOrder: order %s not found", ordID)
 	}
 	o := answ.Result[0]
 	if o.State != "live" && o.State != "partially_filled" {
-		return futures_orderList{}, fmt.Errorf("okx amendOrder(attached TP/SL): order %s is %s, not pending", ordID, o.State)
+		return futures_orderList{}, fmt.Errorf("okx amendOrder: order %s is %s, not pending", ordID, o.State)
 	}
 	return o, nil
 }

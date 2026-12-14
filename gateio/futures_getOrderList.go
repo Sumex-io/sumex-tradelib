@@ -160,6 +160,7 @@ type gateio_priceOrderInitialList struct {
 	Price      string `json:"price"`
 	Tif        string `json:"tif"`
 	ReduceOnly bool   `json:"is_reduce_only"`
+	IsClose    bool   `json:"is_close"`
 	Text       string `json:"text,omitempty"`
 
 	// Ключевое для hedge/dual mode закрытия:
@@ -181,6 +182,10 @@ func convertGateioPriceOrdersToStd(in []gateio_priceOrderList) (out []entity.Fut
 	}
 
 	for _, po := range in {
+		if isConditionalPriceOrder(po.OrderType, po.Initial.IsClose, po.Initial.AutoSize) {
+			out = append(out, conditionalPriceOrderRow(po))
+			continue
+		}
 		symbol := po.Initial.Contract
 		orderID := int64ToString(po.ID)
 
@@ -280,4 +285,27 @@ func convertGateioPriceOrdersToStd(in []gateio_priceOrderList) (out []entity.Fut
 func int64ToString(v int64) string {
 	// без fmt чтобы не тянуть лишнее
 	return utils.Int64ToString(v)
+}
+
+func conditionalPriceOrderRow(po gateio_priceOrderList) entity.Futures_OrdersList {
+	side, positionSide, closing := gateioOrderSides(po.Initial.Size, po.Initial.ReduceOnly, "")
+	price, orderType := conditionalExecution(po.Initial.Price)
+	return entity.Futures_OrdersList{
+		Symbol:        po.Initial.Contract,
+		OrderID:       int64ToString(po.ID),
+		ClientOrderID: po.Initial.Text,
+		Side:          side,
+		PositionSide:  positionSide,
+		PositionSize:  utils.Int64ToString(absInt64(po.Initial.Size)),
+		ExecutedSize:  "0",
+		Price:         price,
+		Type:          orderType,
+		Status:        "UNTRIGGERED",
+		CreateTime:    int64(po.Create_time * 1000.0),
+		UpdateTime:    int64(po.Update_time * 1000.0),
+		ReduceOnly:    closing,
+		Conditional:   true,
+		TriggerPrice:  po.Trigger.Price,
+		TriggerBy:     triggerSourceFromGateio(po.Trigger.PriceType),
+	}
 }

@@ -249,6 +249,11 @@ func weexRatioString(numerator, denominator string) string {
 
 func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []entity.Futures_OrdersList) {
 	for _, item := range answ {
+		typ := strings.ToUpper(item.Type)
+		// A triggered STOP or TAKE_PROFIT rests in the book under its algo id as a plain order
+		if execution, ok := conditionalExecutions[typ]; ok {
+			typ = string(execution)
+		}
 		res = append(res, entity.Futures_OrdersList{
 			Symbol:        item.Symbol,
 			OrderID:       strconv.FormatInt(item.OrderId, 10),
@@ -258,7 +263,7 @@ func (c *futures_converts) convertOrderList(answ []futures_orderList) (res []ent
 			PositionSize:  item.OrigQty,
 			ExecutedSize:  item.ExecutedQty,
 			Price:         item.Price,
-			Type:          strings.ToUpper(item.Type),
+			Type:          typ,
 			Status:        strings.ToUpper(item.Status),
 			CreateTime:    item.Time,
 			UpdateTime:    item.UpdateTime,
@@ -273,6 +278,11 @@ func (c *futures_converts) convertAlgoOrderList(in []futures_algoOrder) (out []e
 	}
 
 	for _, item := range in {
+		if execution, ok := conditionalExecution(item); ok {
+			out = append(out, conditionalListRow(item, execution))
+			continue
+		}
+
 		typ := strings.ToUpper(item.OrderType)
 		tpOrder := typ == "TAKE_PROFIT" || typ == "TAKE_PROFIT_MARKET"
 		slOrder := typ == "STOP" || typ == "STOP_MARKET"
@@ -301,6 +311,60 @@ func (c *futures_converts) convertAlgoOrderList(in []futures_algoOrder) (out []e
 	}
 
 	return out
+}
+
+// placeTpSlOrder always makes a reduce-only order, so an algo order that may open a position is a conditional one.
+func conditionalExecution(item futures_algoOrder) (entity.OrderType, bool) {
+	execution, ok := conditionalExecutions[strings.ToUpper(item.OrderType)]
+	if !ok {
+		return "", false
+	}
+	if strings.HasSuffix(item.ClientAlgoId, conditionalClientAlgoTag) || !item.ReduceOnly && !item.ClosePosition {
+		return execution, true
+	}
+	return "", false
+}
+
+func conditionalLimitPrice(item futures_algoOrder, execution entity.OrderType) string {
+	if execution == entity.OrderTypeMarket {
+		return ""
+	}
+	return utils.PriceOrEmpty(item.Price)
+}
+
+func conditionalListRow(item futures_algoOrder, execution entity.OrderType) entity.Futures_OrdersList {
+	status := strings.ToUpper(item.AlgoStatus)
+	switch status {
+	case "NEW", "PENDING", "UNTRIGGERED":
+		status = "UNTRIGGERED"
+	}
+	return entity.Futures_OrdersList{
+		Symbol:        item.Symbol,
+		OrderID:       strconv.FormatInt(item.AlgoId, 10),
+		ClientOrderID: item.ClientAlgoId,
+		PositionSide:  strings.ToUpper(item.PositionSide),
+		Side:          strings.ToUpper(item.Side),
+		PositionSize:  item.Quantity,
+		ExecutedSize:  "0",
+		Price:         conditionalLimitPrice(item, execution),
+		Type:          string(execution),
+		Status:        status,
+		CreateTime:    item.CreateTime,
+		UpdateTime:    item.UpdateTime,
+		ReduceOnly:    item.ReduceOnly,
+		Conditional:   true,
+		TriggerPrice:  item.TriggerPrice,
+		TriggerBy:     triggerSourceFromWorkingType(item.WorkingType),
+	}
+}
+
+func triggerSourceFromWorkingType(v string) string {
+	for source, name := range weexWorkingType {
+		if strings.EqualFold(name, v) {
+			return string(source)
+		}
+	}
+	return ""
 }
 
 func (c *futures_converts) convertCancelOrder(in futures_cancelOrder_Response) (out []entity.PlaceOrder) {
@@ -336,6 +400,12 @@ func (c *futures_converts) convertAlgoOrdersHistory(in []futures_algoOrder, exec
 			executedPrice = price
 		}
 
+		execution, conditional := conditionalExecution(item)
+		if conditional {
+			typ = string(execution)
+			price = conditionalLimitPrice(item, execution)
+		}
+
 		updateTime := item.TriggerTime
 		if updateTime == 0 {
 			updateTime = item.UpdateTime
@@ -359,6 +429,9 @@ func (c *futures_converts) convertAlgoOrdersHistory(in []futures_algoOrder, exec
 			TpOrder:       strings.HasPrefix(typ, "TAKE_PROFIT"),
 			SlOrder:       typ == "STOP" || typ == "STOP_MARKET",
 			ReduceOnly:    item.ReduceOnly || item.ClosePosition,
+		}
+		if conditional {
+			row.Conditional, row.TriggerPrice, row.TriggerBy = true, item.TriggerPrice, triggerSourceFromWorkingType(item.WorkingType)
 		}
 
 		// A full-position TP/SL has quantity 0; the triggered order holds the fill.

@@ -163,43 +163,7 @@ func (s *futures_getOrderList) fetchActiveStopOrders(ctx context.Context, opts .
 
 	out := make([]futures_orderList, 0, len(answ.Result.Items))
 	for _, so := range answ.Result.Items {
-		// Маппинг в общий формат.
-		// Примечание: некоторые поля у stop-ордеров могут отсутствовать — оставляем нули/пустые.
-		istp := false
-		issl := false
-		if so.Side == "sell" {
-			if so.Stop == "up" {
-				istp = true
-			} else {
-				issl = true
-			}
-		} else {
-			if so.Stop == "up" {
-				issl = true
-			} else {
-				istp = true
-			}
-		}
-		out = append(out, futures_orderList{
-			Symbol:       so.Symbol,
-			ID:           so.ID,
-			ClientOid:    so.ClientOid,
-			OpType:       so.OpType,
-			Type:         so.Type, // часто будет "limit" или "market"
-			Side:         so.Side,
-			PositionSide: so.PositionSide,
-			Price:        so.StopPrice,
-			Size:         so.Size,
-			FilledSize:   so.FilledSize,
-			TradeType:    so.TradeType,
-			MarginMode:   so.MarginMode,
-			Leverage:     so.Leverage,
-			Status:       so.Status,
-			CreatedAt:    so.CreatedAt,
-			UpdatedAt:    so.UpdatedAt,
-			TpOrder:      istp,
-			SlOrder:      issl,
-		})
+		out = append(out, stopOrderToList(so))
 	}
 
 	return out, nil
@@ -232,6 +196,7 @@ type futures_orderList struct {
 	CloseOrder    bool    `json:"closeOrder"`
 	TpOrder       bool    `json:"tpOrder" bson:"tpOrder"`
 	SlOrder       bool    `json:"slOrder" bson:"slOrder"`
+	Conditional   bool    `json:"-"`
 }
 
 // Stop orders (TP/SL) — поля могут немного отличаться, но базовые обычно такие.
@@ -246,10 +211,13 @@ type futures_stopOrder struct {
 	Stop         string `json:"stop"`
 	PositionSide string `json:"positionSide"`
 
-	Price      string  `json:"price"`
-	StopPrice  string  `json:"stopPrice"`
-	Size       float64 `json:"size"`
-	FilledSize float64 `json:"filledSize"`
+	Price         string  `json:"price"`
+	StopPrice     string  `json:"stopPrice"`
+	StopPriceType string  `json:"stopPriceType"`
+	Size          float64 `json:"size"`
+	FilledSize    float64 `json:"filledSize"`
+	ReduceOnly    bool    `json:"reduceOnly"`
+	CloseOrder    bool    `json:"closeOrder"`
 
 	TradeType  string `json:"tradeType"`
 	MarginMode string `json:"marginMode"`

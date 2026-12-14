@@ -70,43 +70,42 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 
 	out := s.convert.convertOrderList(answ1.Result)
 
-	// -----------------------------------------
-	// 2) TP/SL (plan/trigger) открытые ордера
-	// -----------------------------------------
-	// Док: Get Pending Trigger Order (plan orders / TP/SL) :contentReference[oaicite:1]{index=1}
-	r2 := &utils.Request{
-		Method:   http.MethodGet,
-		Endpoint: "/api/v2/mix/order/orders-plan-pending",
-		SecType:  utils.SecTypeSigned,
-	}
+	// 2) plan orders: profit_loss carries TP/SL, normal_plan the conditional orders
+	for _, planType := range []string{"profit_loss", planTypeNormal} {
+		r2 := &utils.Request{
+			Method:   http.MethodGet,
+			Endpoint: "/api/v2/mix/order/orders-plan-pending",
+			SecType:  utils.SecTypeSigned,
+		}
 
-	m2 := utils.Params{
-		"productType": "USDT-FUTURES",
-		"marginCoin":  "USDT",
-		"planType":    "profit_loss",
-	}
-	if s.symbol != nil {
-		m2["symbol"] = *s.symbol
-	}
-	if s.limit != nil {
-		m2["limit"] = *s.limit
-	}
+		m2 := utils.Params{
+			"productType": "USDT-FUTURES",
+			"marginCoin":  "USDT",
+			"planType":    planType,
+		}
+		if s.symbol != nil {
+			m2["symbol"] = *s.symbol
+		}
+		if s.limit != nil {
+			m2["limit"] = *s.limit
+		}
 
-	r2.SetParams(m2)
+		r2.SetParams(m2)
 
-	data2, _, err := s.callAPI(ctx, r2, opts...)
-	if err != nil {
-		return res, err
-	}
+		data2, _, err := s.callAPI(ctx, r2, opts...)
+		if err != nil {
+			return res, err
+		}
 
-	var answ2 struct {
-		Result futures_planOrderList `json:"data"`
-	}
-	if err := json.Unmarshal(data2, &answ2); err != nil {
-		return res, err
-	}
+		var answ2 struct {
+			Result futures_planOrderList `json:"data"`
+		}
+		if err := json.Unmarshal(data2, &answ2); err != nil {
+			return res, err
+		}
 
-	out = append(out, s.convert.convertPlanOrderList(answ2.Result)...)
+		out = append(out, s.convert.convertPlanOrderList(answ2.Result)...)
+	}
 
 	// -----------------------------------------
 	// 3) optional local фильтр по orderType (если нужно)
@@ -153,24 +152,30 @@ type futures_orderList struct {
 
 // plan/trigger orders (TP/SL и прочие) — структура по docs Bitget Trigger Order -> Get Pending Trigger Order :contentReference[oaicite:2]{index=2}
 type futures_planOrderList struct {
-	Orders []struct {
-		Symbol    string `json:"symbol"`
-		OrderId   string `json:"orderId"`
-		ClientOid string `json:"clientOid"`
+	Orders []futures_planOrder `json:"entrustedList"`
+}
 
-		Side      string `json:"side"`
-		PosSide   string `json:"posSide"`
-		TradeSide string `json:"tradeSide"`
+type futures_planOrder struct {
+	Symbol    string `json:"symbol"`
+	OrderId   string `json:"orderId"`
+	ClientOid string `json:"clientOid"`
 
-		PlanType     string `json:"planType"`  // profit_plan / loss_plan / pos_profit / pos_loss / normal_plan ...
-		OrderType    string `json:"orderType"` // limit/market и т.п.
-		TriggerPrice string `json:"triggerPrice"`
-		ExecutePrice string `json:"executePrice"` // может быть "0" для market
+	Side      string `json:"side"`
+	PosSide   string `json:"posSide"`
+	TradeSide string `json:"tradeSide"`
 
-		Size   string `json:"size"`
-		Status string `json:"planStatus"` // not_trigger / triggered / canceled etc
+	PlanType     string `json:"planType"`  // profit_plan / loss_plan / pos_profit / pos_loss / normal_plan ...
+	OrderType    string `json:"orderType"` // limit/market и т.п.
+	TriggerPrice string `json:"triggerPrice"`
+	ExecutePrice string `json:"executePrice"` // может быть "0" для market
 
-		CTime string `json:"cTime"`
-		UTime string `json:"uTime"`
-	} `json:"entrustedList"`
+	Size   string `json:"size"`
+	Status string `json:"planStatus"` // not_trigger / triggered / canceled etc
+
+	Price       string `json:"price"`
+	TriggerType string `json:"triggerType"`
+	MarginMode  string `json:"marginMode"`
+
+	CTime string `json:"cTime"`
+	UTime string `json:"uTime"`
 }

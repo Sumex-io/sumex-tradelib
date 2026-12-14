@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Sumex-io/sumex-tradelib/entity"
@@ -34,6 +35,19 @@ type futures_placeOrder struct {
 	tpPrice        *string
 	slPrice        *string
 	entirePosition *bool
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 func (s *futures_placeOrder) TpPrice(v string) *futures_placeOrder {
@@ -124,6 +138,10 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 	isSL := s.slOrder != nil && *s.slOrder
 	if isTP && isSL {
 		return res, errors.New("gateio futures_placeOrder: TpOrder and SlOrder cannot both be true")
+	}
+
+	if !isTP && !isSL && s.triggerPrice != nil && strings.TrimSpace(*s.triggerPrice) != "" {
+		return s.placeConditional(ctx, opts...)
 	}
 
 	// ---------------- TP/SL via price_orders ----------------
@@ -415,9 +433,145 @@ type gateioPriceOrderTrigger struct {
 	PriceType    int    `json:"price_type"`    // 0 last price
 	Rule         int    `json:"rule"`          // 1 >=, 2 <=
 	Price        string `json:"price"`         // trigger price
+	Expiration   int    `json:"expiration,omitempty"`
 }
 
 type gateioPriceOrderBody struct {
 	Initial gateioPriceOrderInitial `json:"initial"`
 	Trigger gateioPriceOrderTrigger `json:"trigger"`
+}
+
+var gateioPriceTypes = map[utils.TriggerSource]int{
+	utils.TriggerSourceLast:  0,
+	utils.TriggerSourceMark:  1,
+	utils.TriggerSourceIndex: 2,
+}
+
+var gateioRules = map[utils.TriggerDirection]int{
+	utils.TriggerRise: 1,
+	utils.TriggerFall: 2,
+}
+
+func (s *futures_placeOrder) placeConditional(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
+	if s.symbol == nil || strings.TrimSpace(*s.symbol) == "" {
+		return res, errors.New("gateio futures_placeOrder: symbol is required for a conditional order")
+	}
+	if s.side == nil {
+		return res, errors.New("gateio futures_placeOrder: side is required for a conditional order")
+	}
+	if s.tpPrice != nil || s.slPrice != nil {
+		return res, errors.New("gateio futures_placeOrder: a conditional order cannot carry tpPrice/slPrice")
+	}
+	source, err := utils.ParseTriggerSource(derefString(s.triggerBy))
+	if err != nil {
+		return res, fmt.Errorf("gateio futures_placeOrder: %w", err)
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(derefString(s.size)), 10, 64)
+	if err != nil || size <= 0 {
+		return res, fmt.Errorf("gateio futures_placeOrder: conditional size must be a positive whole number of contracts, got %q", derefString(s.size))
+	}
+	if *s.side == entity.SideTypeSell {
+		size = -size
+	}
+
+	init := gateioPriceOrderInitial{Contract: *s.symbol, Size: size, Price: "0", Tif: "ioc", Text: "api"}
+	if s.orderType == nil || *s.orderType != entity.OrderTypeMarket {
+		price := utils.PriceOrEmpty(derefString(s.price))
+		if price == "" {
+			return res, errors.New("gateio futures_placeOrder: a limit conditional order needs a price")
+		}
+		init.Price, init.Tif = price, "gtc"
+	}
+	if s.clientOrderID != nil && strings.TrimSpace(*s.clientOrderID) != "" {
+		init.Text = *s.clientOrderID
+	}
+	init.ReduceOnly = (s.reduce != nil && *s.reduce) || s.hedgeCloses()
+
+	trigger := strings.TrimSpace(*s.triggerPrice)
+	current, err := s.currentPrice(ctx, source, opts...)
+	if err != nil {
+		return res, err
+	}
+	direction, err := utils.DeriveTriggerDirection(trigger, current)
+	if err != nil {
+		return res, err
+	}
+	tr := gateioPriceOrderTrigger{PriceType: gateioPriceTypes[source], Rule: gateioRules[direction], Price: trigger}
+
+	jInit, err := json.Marshal(init)
+	if err != nil {
+		return res, err
+	}
+	jTrigger, err := json.Marshal(tr)
+	if err != nil {
+		return res, err
+	}
+	r := &utils.Request{
+		Method:   http.MethodPost,
+		Endpoint: strings.Replace("/api/v4/futures/{settle}/price_orders", "{settle}", *s.settle, 1),
+		SecType:  utils.SecTypeSigned,
+	}
+	r.SetFormParamsStruct(utils.Params{"initial": jInit, "trigger": jTrigger})
+
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return res, markRejection(err)
+	}
+	var answ struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(data, &answ); err != nil {
+		return res, err
+	}
+	return s.convert.convertPlaceOrder(futures_placeOrder_Response{Contract: *s.symbol, ID: answ.ID, Text: init.Text}), nil
+}
+
+func (s *futures_placeOrder) hedgeCloses() bool {
+	if s.hedgeMode == nil || !*s.hedgeMode || s.positionSide == nil || s.side == nil {
+		return false
+	}
+	pos, side := strings.ToUpper(string(*s.positionSide)), strings.ToUpper(string(*s.side))
+	return (pos == "LONG" && side == "SELL") || (pos == "SHORT" && side == "BUY")
+}
+
+func (s *futures_placeOrder) currentPrice(ctx context.Context, source utils.TriggerSource, opts ...utils.RequestOption) (string, error) {
+	r := &utils.Request{
+		Method:   http.MethodGet,
+		Endpoint: strings.Replace("/api/v4/futures/{settle}/tickers", "{settle}", *s.settle, 1),
+		SecType:  utils.SecTypeNone,
+	}
+	r.SetParams(utils.Params{"contract": *s.symbol})
+	data, _, err := s.callAPI(ctx, r, opts...)
+	if err != nil {
+		return "", err
+	}
+	var tickers []struct {
+		Contract   string `json:"contract"`
+		Last       string `json:"last"`
+		MarkPrice  string `json:"mark_price"`
+		IndexPrice string `json:"index_price"`
+	}
+	if err := json.Unmarshal(data, &tickers); err != nil {
+		return "", err
+	}
+	for _, t := range tickers {
+		if t.Contract != *s.symbol {
+			continue
+		}
+		switch source {
+		case utils.TriggerSourceLast:
+			return t.Last, nil
+		case utils.TriggerSourceIndex:
+			return t.IndexPrice, nil
+		}
+		return t.MarkPrice, nil
+	}
+	return "", fmt.Errorf("gateio futures_placeOrder: no ticker for %s", *s.symbol)
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

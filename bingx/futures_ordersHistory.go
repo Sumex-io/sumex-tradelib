@@ -109,6 +109,8 @@ type futures_ordersHistory_Response struct {
 	Type            string `json:"type"`
 	OrigQty         string `json:"origQty"`
 	Price           string `json:"price"`
+	StopPrice       string `json:"stopPrice"`
+	WorkingType     string `json:"workingType"`
 	ExecutedQty     string `json:"executedQty"`
 	AvgPrice        string `json:"avgPrice"`
 	CumQuote        string `json:"cumQuote"`

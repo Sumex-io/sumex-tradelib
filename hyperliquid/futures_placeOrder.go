@@ -35,6 +35,19 @@ type futures_placeOrder struct {
 	tpOrder        *bool
 	slOrder        *bool
 	entirePosition *bool
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 // 10 bps left IOC market orders unfilled whenever the book moved between the l2Book read and the order (live F13/F37).
@@ -147,6 +160,16 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, fmt.Errorf("hyperliquid futures placeOrder: tpOrder and slOrder cannot both be true")
 	}
 
+	conditional := s.triggerPrice != nil && strings.TrimSpace(*s.triggerPrice) != ""
+	if conditional {
+		if isTP || isSL || s.tpPrice != nil || s.slPrice != nil {
+			return nil, fmt.Errorf("hyperliquid futures placeOrder: a conditional order takes no tp/sl")
+		}
+		if cloid, err = markConditionalCloid(cloid); err != nil {
+			return nil, err
+		}
+	}
+
 	grouping := "na"
 	if entire {
 		grouping = "positionTpsl"
@@ -160,7 +183,11 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		C: cloid,
 	}
 
-	if isTP || isSL {
+	if conditional {
+		if err := s.applyConditional(ctx, asset, coin, &order, opts...); err != nil {
+			return nil, err
+		}
+	} else if isTP || isSL {
 		if s.price == nil || strings.TrimSpace(*s.price) == "" {
 			return nil, fmt.Errorf("hyperliquid futures placeOrder: price is required for tp/sl order")
 		}
@@ -366,6 +393,9 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 	data, _, err := s.callAPI(ctx, r, opts...)
 	if err != nil {
+		if conditional {
+			err = markRejection(err)
+		}
 		return nil, err
 	}
 	answ := spot_placeOrderResponse{}
@@ -375,6 +405,9 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 
 	for _, st := range answ.Response.Data.Statuses {
 		if strings.TrimSpace(st.Error) != "" {
+			if conditional {
+				return nil, markRejection(&aPIError{Raw: data})
+			}
 			return nil, &aPIError{Raw: data}
 		}
 	}

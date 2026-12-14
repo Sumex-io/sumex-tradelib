@@ -85,8 +85,8 @@ func (s *futures_getOrderList) Do(ctx context.Context, opts ...utils.RequestOpti
 		res = append(res, s.convert.convertOrderList(dropInverse(answ.Result, func(o futures_orderList) string { return o.InstId }))...)
 	}
 
-	// 2) algo pending, which orders-pending never shows: conditional (separate TP/SL) and oco (TP+SL of a filled order)
-	for _, ordType := range []string{"conditional", "oco"} {
+	// 2) algo pending, which orders-pending never shows: conditional (separate TP/SL), oco (TP+SL of a filled order), trigger (conditional orders)
+	for _, ordType := range []string{"conditional", "oco", algoOrdTypeTrigger} {
 		r := &utils.Request{
 			Method:   http.MethodGet,
 			Endpoint: "/api/v5/trade/orders-algo-pending",
@@ -146,6 +146,7 @@ type futures_orderList struct {
 	Side           string                             `json:"side"`
 	State          string                             `json:"state"`
 	FillSz         string                             `json:"fillSz"`
+	AccFillSz      string                             `json:"accFillSz"`
 	IsTpLimit      string                             `json:"isTpLimit"`
 	ReduceOnly     string                             `json:"reduceOnly"`
 	UTime          string                             `json:"uTime"`
@@ -184,4 +185,10 @@ type futures_algoOrder struct {
 	TriggerPx string `json:"triggerPx"`
 
 	CloseFraction string `json:"closeFraction"`
+
+	TriggerPxType string `json:"triggerPxType"`
+	OrdPx         string `json:"ordPx"`
+	ReduceOnly    string `json:"reduceOnly"`
+	TdMode        string `json:"tdMode"`
+	Lever         string `json:"lever"`
 }

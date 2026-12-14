@@ -21,6 +21,12 @@ type futures_cancelOrder struct {
 	orderID       *string
 	clientOrderID *string
 	isTpSl        *bool
+	conditional   *bool
+}
+
+func (s *futures_cancelOrder) Conditional(v bool) *futures_cancelOrder {
+	s.conditional = &v
+	return s
 }
 
 func (s *futures_cancelOrder) IsTpSl(v bool) *futures_cancelOrder {
@@ -44,7 +50,7 @@ func (s *futures_cancelOrder) ClientOrderID(clientOrderID string) *futures_cance
 }
 
 func (s *futures_cancelOrder) Do(ctx context.Context, opts ...utils.RequestOption) (res []entity.PlaceOrder, err error) {
-	isAlgo := s.isTpSl != nil && *s.isTpSl
+	isAlgo := s.isTpSl != nil && *s.isTpSl || s.conditional != nil && *s.conditional
 
 	r := &utils.Request{
 		Method:  http.MethodDelete,

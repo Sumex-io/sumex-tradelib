@@ -226,8 +226,8 @@ func (c *futures_converts) convertPlaceOrder(in futures_placeOrder_Response) (ou
 
 func (c *futures_converts) convertPlaceOrder_extra(in futures_placeOrder_Response_Extra) (out []entity.PlaceOrder) {
 	out = append(out, entity.PlaceOrder{
-		OrderID:       in.Order.OrderID.(string),
-		ClientOrderID: in.Order.ClientOrderId.(string),
+		OrderID:       in.Order.OrderID.String(),
+		ClientOrderID: derefString(in.Order.ClientOrderId),
 		Ts:            time.Now().UTC().UnixMilli(),
 	})
 	return out
@@ -249,6 +249,21 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 		// // }
 		istp := false
 		isls := false
+		orderType := strings.ToUpper(item.Type)
+		status := strings.ToUpper(item.Status)
+		triggerPrice, triggerBy := "", ""
+
+		execution, conditional := conditionalExecutions[orderType]
+		if conditional {
+			orderType = execution
+			if execution == string(entity.OrderTypeMarket) {
+				item.Price = ""
+			}
+			triggerPrice, triggerBy = item.StopPrice, triggerSourceFromWorkingType(item.WorkingType)
+			if status == "NEW" {
+				status = "UNTRIGGERED"
+			}
+		}
 
 		if strings.ToUpper(item.Type) == "TAKE_PROFIT_MARKET" {
 			istp = true
@@ -266,12 +281,12 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 			PositionID:    fmt.Sprintf("%d", item.PositionID),
 			Side:          item.Side,
 			PositionSide:  item.PositionSide,
-			Type:          strings.ToUpper(item.Type),
+			Type:          orderType,
 			PositionSize:  item.OrigQty,
 			ExecutedSize:  item.ExecutedQty,
 			Price:         item.Price,
 			Leverage:      strings.Replace(item.Leverage, "X", "", 1),
-			Status:        strings.ToUpper(item.Status),
+			Status:        status,
 			CreateTime:    item.Time,
 			UpdateTime:    item.UpdateTime,
 			TpOrder:       istp,
@@ -280,6 +295,10 @@ func (c *futures_converts) convertOrderList(in futures_orderList) (out []entity.
 
 			TakeProfitPrice: item.TakeProfit.price(),
 			StopLossPrice:   item.StopLoss.price(),
+
+			Conditional:  conditional,
+			TriggerPrice: triggerPrice,
+			TriggerBy:    triggerBy,
 		})
 	}
 	return out
@@ -363,6 +382,18 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 
 		tpOrder := false
 		slOrder := false
+		price := item.Price
+		triggerPrice, triggerBy := "", ""
+
+		execution, conditional := conditionalExecutions[orderType]
+		if conditional {
+			orderType = execution
+			price = utils.PriceOrEmpty(price)
+			if execution == string(entity.OrderTypeMarket) {
+				price = ""
+			}
+			triggerPrice, triggerBy = item.StopPrice, triggerSourceFromWorkingType(item.WorkingType)
+		}
 
 		switch orderType {
 		case "TAKE_PROFIT", "TAKE_PROFIT_MARKET":
@@ -380,7 +411,7 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			PositionSide:   strings.ToUpper(item.PositionSide),
 			PositionSize:   item.OrigQty,
 			ExecutedSize:   item.ExecutedQty,
-			Price:          item.Price,
+			Price:          price,
 			ExecutedPrice:  item.AvgPrice,
 			RealisedProfit: item.Profit,
 			Fee:            item.Commission,
@@ -393,6 +424,10 @@ func (c *futures_converts) convertOrdersHistory(in []futures_ordersHistory_Respo
 			UpdateTime:     item.UpdateTime,
 			TpOrder:        tpOrder,
 			SlOrder:        slOrder,
+
+			Conditional:  conditional,
+			TriggerPrice: triggerPrice,
+			TriggerBy:    triggerBy,
 		})
 	}
 
@@ -438,6 +473,20 @@ func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+var conditionalExecutions = map[string]string{
+	"TRIGGER_MARKET": string(entity.OrderTypeMarket),
+	"TRIGGER_LIMIT":  string(entity.OrderTypeLimit),
+}
+
+func triggerSourceFromWorkingType(v string) string {
+	for source, name := range bingxWorkingType {
+		if strings.EqualFold(name, v) {
+			return string(source)
 		}
 	}
 	return ""

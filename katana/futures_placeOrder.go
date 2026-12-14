@@ -42,6 +42,19 @@ type futures_placeOrder struct {
 	slOrder *bool
 	tpPrice *string
 	slPrice *string
+
+	triggerPrice *string
+	triggerBy    *string
+}
+
+func (s *futures_placeOrder) TriggerPrice(v string) *futures_placeOrder {
+	s.triggerPrice = &v
+	return s
+}
+
+func (s *futures_placeOrder) TriggerBy(v string) *futures_placeOrder {
+	s.triggerBy = &v
+	return s
 }
 
 func (s *futures_placeOrder) Symbol(symbol string) *futures_placeOrder {
@@ -122,6 +135,9 @@ func (s *futures_placeOrder) Do(ctx context.Context, opts ...utils.RequestOption
 		return nil, errors.New("katana: placeOrder requires a size")
 	}
 	symbol := strings.TrimSpace(*s.symbol)
+	if s.isConditional() {
+		return s.placeConditional(ctx, symbol, opts...)
+	}
 
 	orderTypeInput := ""
 	if s.orderType != nil {
@@ -268,7 +284,7 @@ func (s *futures_placeOrder) cancelOrphanReduceOnlyOrders(parent context.Context
 		return
 	}
 	for _, o := range orders {
-		if o.Market != symbol || !o.ReduceOnly || o.OrderId == "" {
+		if o.Market != symbol || !o.ReduceOnly || o.OrderId == "" || isConditionalOrder(o) {
 			continue
 		}
 		cancel := &futures_cancelOrder{callAPI: s.callAPI, convert: s.convert, resolveWallet: s.resolveWallet, sign: s.sign}

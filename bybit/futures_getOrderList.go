@@ -83,6 +83,7 @@ type futures_orderList struct {
 	CumExecQty     string `json:"cumExecQty"`
 	Price          string `json:"price"`
 	TriggerPrice   string `json:"triggerPrice"`
+	TriggerBy      string `json:"triggerBy"`
 	TakeProfit     string `json:"takeProfit"`
 	StopLoss       string `json:"stopLoss"`
 	OrderType      string `json:"orderType"`

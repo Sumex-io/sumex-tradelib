@@ -445,6 +445,10 @@ func convertPlaceOrder(in []placeOrder_Response) (out []entity.PlaceOrder) {
 
 func (c *futures_converts) convertAlgoOrderList(in []futures_algoOrder) (out []entity.Futures_OrdersList) {
 	for _, it := range in {
+		if isTriggerAlgo(it.OrdType) {
+			out = append(out, convertTriggerAlgoOrder(it))
+			continue
+		}
 		row := entity.Futures_OrdersList{
 			Symbol:        it.InstId,
 			OrderID:       it.AlgoId,
@@ -476,6 +480,53 @@ func (c *futures_converts) convertAlgoOrderList(in []futures_algoOrder) (out []e
 	}
 
 	return out
+}
+
+func isTriggerAlgo(ordType string) bool {
+	return strings.EqualFold(strings.TrimSpace(ordType), algoOrdTypeTrigger)
+}
+
+func triggerExecution(ordPx string) (orderType, price string) {
+	if strings.TrimSpace(ordPx) == marketOrderPx {
+		return string(entity.OrderTypeMarket), ""
+	}
+	if px := utils.PriceOrEmpty(ordPx); px != "" {
+		return string(entity.OrderTypeLimit), px
+	}
+	return string(entity.OrderTypeMarket), ""
+}
+
+func convertTriggerAlgoOrder(it futures_algoOrder) entity.Futures_OrdersList {
+	reduceOnly := it.ReduceOnly == "true"
+	positionSide := strings.ToUpper(it.PosSide)
+	if it.PosSide == "" || strings.EqualFold(it.PosSide, "net") {
+		positionSide = netPositionSide(it.Side, reduceOnly)
+	}
+	status := strings.ToUpper(it.State)
+	if strings.EqualFold(it.State, "live") {
+		status = "UNTRIGGERED"
+	}
+	orderType, price := triggerExecution(it.OrdPx)
+	return entity.Futures_OrdersList{
+		Symbol:        it.InstId,
+		OrderID:       it.AlgoId,
+		ClientOrderID: it.AlgoClOrdId,
+		PositionSide:  positionSide,
+		Side:          strings.ToUpper(it.Side),
+		PositionSize:  it.Sz,
+		ExecutedSize:  "0",
+		Price:         price,
+		Leverage:      it.Lever,
+		Type:          orderType,
+		Status:        status,
+		MarginMode:    strings.ToUpper(it.TdMode),
+		ReduceOnly:    reduceOnly,
+		CreateTime:    strToInt64Safe(it.CTime),
+		UpdateTime:    strToInt64Safe(it.UTime),
+		Conditional:   true,
+		TriggerPrice:  it.TriggerPx,
+		TriggerBy:     triggerSourceFromOKX(it.TriggerPxType),
+	}
 }
 
 func isSetTriggerPx(px string) bool {

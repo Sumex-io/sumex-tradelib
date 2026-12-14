@@ -1,6 +1,7 @@
 package okx
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -15,10 +16,15 @@ var codeReplies = map[float64]string{
 	59000: "Setting failed. Cancel any open orders, close positions, and stop trading bots first.",
 }
 
+var rejectionMarkers = map[string]string{
+	"51299": utils.ConditionalOrdersLimit,
+}
+
 type venueBody struct {
-	code float64
-	msg  string
-	sMsg string
+	code  float64
+	msg   string
+	sCode string
+	sMsg  string
 }
 
 // ParseError reads OKX's {code, msg, data[0].sMsg} body out of the text aPIError carries.
@@ -45,6 +51,9 @@ func describe(text string) utils.ErrorReply {
 	if !isJSON || text == "null" {
 		return utils.BadRequest(text)
 	}
+	if marked, ok := markedRejection(text); ok {
+		return utils.BadRequest(marked)
+	}
 	body := parse(obj)
 	msg := body.msg
 	if msg == "" {
@@ -70,6 +79,40 @@ func parse(obj map[string]interface{}) venueBody {
 	if data, _ := obj["data"].([]interface{}); len(data) > 0 {
 		first, _ := data[0].(map[string]interface{})
 		body.sMsg = strings.TrimSpace(utils.JSONString(first, "sMsg"))
+		if code, ok := utils.JSONText(first, "sCode"); ok {
+			body.sCode = strings.TrimSpace(code)
+		}
 	}
 	return body
+}
+
+func markRejection(err error) error {
+	if err == nil {
+		return nil
+	}
+	if marked, ok := markedRejection(err.Error()); ok {
+		return errors.New(marked)
+	}
+	return err
+}
+
+func markedRejection(text string) (string, bool) {
+	obj, isJSON := utils.JSONBody(text)
+	if !isJSON || obj == nil {
+		return "", false
+	}
+	body := parse(obj)
+	if body.sCode != "" && body.sCode != "0" {
+		return markedCode(body.sCode, body.sMsg)
+	}
+	code, _ := utils.JSONText(obj, "code")
+	return markedCode(code, body.msg)
+}
+
+func markedCode(code, message string) (string, bool) {
+	marker, known := rejectionMarkers[strings.TrimSpace(code)]
+	if !known {
+		return "", false
+	}
+	return marker + ": " + message, true
 }

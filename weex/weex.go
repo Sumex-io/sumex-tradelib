@@ -165,6 +165,10 @@ func (c *FuturesClient) NewCancelOrder() *futures_cancelOrder {
 	return &futures_cancelOrder{callAPI: c.callAPI}
 }
 
+func (c *FuturesClient) NewCancelOrders() *futures_cancelOrders {
+	return &futures_cancelOrders{callAPI: c.callAPI}
+}
+
 func (c *FuturesClient) NewOrdersHistory() *futures_ordersHistory {
 	return &futures_ordersHistory{callAPI: c.callAPI}
 }
